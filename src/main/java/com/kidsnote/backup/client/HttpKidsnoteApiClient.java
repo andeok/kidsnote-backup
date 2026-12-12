@@ -4,7 +4,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
-import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -18,7 +17,9 @@ import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
@@ -54,12 +55,26 @@ import tools.jackson.databind.ObjectMapper;
  * {@code sessionid} in the login response is parsed directly from the response
  * headers and never persisted anywhere.</p>
  *
- * <p>Expected JSON contracts (stubbed in tests):
+ * <p>Live kidsnote web API contracts (stubbed in tests):
  * <ul>
- *   <li>login: {@code POST /api/v2/login} (form) -> 200 {@code {"session_id":..,"child_id":..}}
- *       and/or {@code Set-Cookie: sessionid=..}</li>
- *   <li>reports: {@code GET /api/v2/reports?child_id=..} -> 200
- *       {@code {"reports":[{"report_id":..,"created_at":..,"images":[{"image_id":..,"url":..,"original_file_name":..}]}]}}</li>
+ *   <li>login: {@code POST /api/web/login} with a JSON body
+ *       {@code {"username":..,"password":..}} -> 200 +
+ *       {@code Set-Cookie: sessionid=..} (JSON {@code session_id} fallback);
+ *       400 (e.g. {@code {"err_code":"invalid_login"}}), redirects, 401/403
+ *       or {@code text/html} -> {@link SessionExpiredException}</li>
+ *   <li>child id: {@code GET /api/v1/me/info} -> {@code children[0].id}
+ *       (fallbacks {@code child_id}, {@code enrollment.child_id}); if absent,
+ *       {@code GET /api/v1/children/} -> first element of the root array or
+ *       of {@code results}</li>
+ *   <li>feeds (DRF paginated): {@code GET /api/v1_2/children/{childId}/reports/?page_size=20}
+ *       (ids prefixed {@code report:}) and
+ *       {@code GET /api/v1_2/children/{childId}/albums/?page_size=20}
+ *       (ids prefixed {@code album:}, 404 tolerated); each page is
+ *       {@code {"results":[{"id":..,"created":..,"attached_images":[{"id":..,"original":..,"original_file_name":..}]}],"next":..}}
+ *       and {@code next} is followed only while it resolves to the SAME
+ *       scheme/host/port as the configured base URL (max
+ *       {@code kidsnoteMaxPagesPerFeed} pages per feed) — otherwise the
+ *       {@code sessionid} cookie would leak to a foreign origin (SSRF)</li>
  * </ul></p>
  */
 @Component
@@ -69,15 +84,30 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
     private static final Set<Integer> REDIRECT_STATUSES = Set.of(301, 302, 303, 307, 308);
     private static final int MAX_REDIRECT_HOPS = 3;
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
-    private static final String LOGIN_PATH = "/api/v2/login";
-    private static final String REPORTS_PATH = "/api/v2/reports";
+    private static final String LOGIN_PATH = "/api/web/login";
+    private static final String ME_INFO_PATH = "/api/v1/me/info";
+    private static final String CHILDREN_PATH = "/api/v1/children/";
+    private static final String CHILD_FEED_PREFIX = "/api/v1_2/children/";
+    private static final String REPORTS_SUFFIX = "/reports/?page_size=20";
+    private static final String ALBUMS_SUFFIX = "/albums/?page_size=20";
+    private static final String REPORT_ID_PREFIX = "report:";
+    private static final String ALBUM_ID_PREFIX = "album:";
+    // Filesystem-safe image-id namespaces (M-1): '_' instead of ':' so the id
+    // stays usable in staging/SFTP/Android/MYBOX file names and cannot collide
+    // with the other feed in the DB UNIQUE(source_id, image_id) key.
+    private static final String REPORT_IMAGE_ID_PREFIX = "report_";
+    private static final String ALBUM_IMAGE_ID_PREFIX = "album_";
+    /** Child-id whitelist (M-2): a safe URL path segment, nothing else. */
+    private static final Pattern CHILD_ID_PATTERN = Pattern.compile("^[A-Za-z0-9_-]+$");
 
     private final HttpClient apiClient;
     private final HttpClient cdnClient;
     private final String baseUrl;
+    private final URI baseUri;
     private final ObjectMapper objectMapper;
     private final boolean allowLocalUrls;
     private final long maxDownloadBytes;
+    private final int maxPagesPerFeed;
 
     public HttpKidsnoteApiClient(
             @Qualifier("kidsnoteApiHttpClient") HttpClient kidsnoteApiHttpClient,
@@ -90,9 +120,11 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
         this.baseUrl = configured.endsWith("/")
                 ? configured.substring(0, configured.length() - 1)
                 : configured;
+        this.baseUri = URI.create(this.baseUrl);
         this.objectMapper = objectMapper;
         this.allowLocalUrls = properties.isAllowLocalUrls();
         this.maxDownloadBytes = properties.getMaxDownloadBytes();
+        this.maxPagesPerFeed = Math.max(1, properties.getKidsnoteMaxPagesPerFeed());
     }
 
     @Override
@@ -105,15 +137,21 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
             // Message deliberately does not echo the input values (M-11).
             throw new IllegalArgumentException("Kidsnote login requires a non-blank username and password");
         }
-        String form = "username=" + URLEncoder.encode(username, StandardCharsets.UTF_8)
-                + "&password=" + URLEncoder.encode(password, StandardCharsets.UTF_8);
+        // Live web API: JSON body {"username":..,"password":..}. The credentials
+        // exist only in this local variable and in the single request body.
+        String body;
+        try {
+            body = objectMapper.writeValueAsString(Map.of("username", username, "password", password));
+        } catch (Exception e) {
+            throw new KidsnoteApiException("Kidsnote login request could not be serialized");
+        }
         HttpRequest request;
         try {
             request = HttpRequest.newBuilder(URI.create(baseUrl + LOGIN_PATH))
                     .timeout(REQUEST_TIMEOUT)
-                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .header("Content-Type", "application/json")
                     .header("Accept", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(form, StandardCharsets.UTF_8))
+                    .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
                     .build();
         } catch (IllegalArgumentException e) {
             throw new KidsnoteApiException("Kidsnote login request could not be built");
@@ -121,67 +159,196 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
 
         HttpResponse<String> response = sendApi(request);
         ensureSessionAlive(response);
+        if (response.statusCode() == 400) {
+            // e.g. {"err_code":"invalid_login"} — bad credentials are an auth
+            // failure and map to 401 KIDSNOTE_AUTH_FAILED in the controller.
+            throw new SessionExpiredException();
+        }
         if (response.statusCode() != 200) {
             // 5xx and other non-200 statuses are transport/protocol failures,
             // not session expiries (M-11).
             throw new KidsnoteApiException("Kidsnote login failed with status " + response.statusCode());
         }
-        JsonNode root = parseJson(response.body());
-        String childId = textOrNull(root, "child_id");
-        String sessionId = textOrNull(root, "session_id");
+        // C-1: parse the sessionid straight from the Set-Cookie response
+        // headers; nothing is stored in any cookie jar. JSON body is only a
+        // fallback when no Set-Cookie header was returned.
+        String sessionId = parseSessionIdFromSetCookie(response.headers().allValues("Set-Cookie"));
         if (sessionId == null || sessionId.isBlank()) {
-            // C-1: parse the sessionid straight from the Set-Cookie response
-            // headers; nothing is stored in any cookie jar.
-            sessionId = parseSessionIdFromSetCookie(response.headers().allValues("Set-Cookie"));
+            sessionId = textOrNull(parseJson(response.body()), "session_id");
         }
-        if (sessionId == null || sessionId.isBlank() || childId == null || childId.isBlank()) {
+        if (sessionId == null || sessionId.isBlank()) {
             throw new KidsnoteApiException("Kidsnote login response is missing session material");
         }
+        String childId = resolveChildId(sessionId);
         return new KidsnoteSession(sessionId, childId);
+    }
+
+    /**
+     * Resolves the child id for the freshly issued session: first
+     * {@code GET /api/v1/me/info} ({@code children[0].id}, with
+     * {@code child_id} / {@code enrollment.child_id} fallbacks), then — only
+     * when {@code me/info} carries no children — {@code GET /api/v1/children/}
+     * (root array or {@code {"results":[...]}}).
+     */
+    private String resolveChildId(String sessionId) {
+        HttpResponse<String> meInfo = sendApi(getJson(uri(ME_INFO_PATH), sessionId));
+        ensureSessionAlive(meInfo);
+        if (meInfo.statusCode() != 200) {
+            throw new KidsnoteApiException("Kidsnote me/info request returned an unexpected status");
+        }
+        String childId = extractChildIdFromMeInfo(parseJson(meInfo.body()));
+        if (childId == null) {
+            HttpResponse<String> children = sendApi(getJson(uri(CHILDREN_PATH), sessionId));
+            ensureSessionAlive(children);
+            if (children.statusCode() != 200) {
+                throw new KidsnoteApiException("Kidsnote children request returned an unexpected status");
+            }
+            JsonNode root = parseJson(children.body());
+            JsonNode first = null;
+            if (root.isArray()) {
+                if (root.size() > 0) {
+                    first = root.get(0);
+                }
+            } else {
+                JsonNode results = root.path("results");
+                if (results.isArray() && results.size() > 0) {
+                    first = results.get(0);
+                }
+            }
+            if (first != null) {
+                childId = textOrNull(first, "id");
+            }
+        }
+        if (childId == null || childId.isBlank()) {
+            throw new KidsnoteApiException("Kidsnote account has no linked child");
+        }
+        // M-2: never hand out (and later persist in the DB) a malformed child id.
+        validateChildId(childId);
+        return childId;
+    }
+
+    /** {@code children[0].id} (number or string), then {@code child_id} / {@code enrollment.child_id} fallbacks. */
+    private static String extractChildIdFromMeInfo(JsonNode root) {
+        JsonNode children = root.path("children");
+        if (children.isArray() && children.size() > 0) {
+            JsonNode first = children.get(0);
+            String id = textOrNull(first, "id");
+            if (id != null && !id.isBlank()) {
+                return id;
+            }
+            id = textOrNull(first, "child_id");
+            if (id != null && !id.isBlank()) {
+                return id;
+            }
+            id = textOrNull(first.path("enrollment"), "child_id");
+            if (id != null && !id.isBlank()) {
+                return id;
+            }
+        }
+        String id = textOrNull(root, "child_id");
+        if (id != null && !id.isBlank()) {
+            return id;
+        }
+        // Low-1: a blank value must yield null so the /api/v1/children/ fallback runs.
+        String enrolled = textOrNull(root.path("enrollment"), "child_id");
+        return (enrolled != null && !enrolled.isBlank()) ? enrolled : null;
     }
 
     @Override
     public List<KidsnoteReportImage> fetchReportImages(String sessionId, String childId) {
         // sessionId/childId are secrets: they appear only in the request, never
         // in logs or exceptions. The stateless client attaches them solely via
-        // this explicit Cookie header (C-1).
-        HttpRequest request;
-        try {
-            request = HttpRequest.newBuilder(URI.create(
-                            baseUrl + REPORTS_PATH + "?child_id=" + URLEncoder.encode(childId, StandardCharsets.UTF_8)))
-                    .timeout(REQUEST_TIMEOUT)
-                    .header("Cookie", "sessionid=" + sessionId)
-                    .header("Accept", "application/json")
-                    .GET()
-                    .build();
-        } catch (IllegalArgumentException e) {
-            throw new KidsnoteApiException("Kidsnote reports request could not be built");
-        }
-
-        HttpResponse<String> response = sendApi(request);
-        ensureSessionAlive(response);
-        if (response.statusCode() != 200) {
-            throw new KidsnoteApiException("Kidsnote reports request returned an unexpected status");
-        }
-
-        JsonNode root = parseJson(response.body());
+        // this explicit Cookie header (C-1). M-2: the child id must pass the
+        // whitelist before it is placed into a URL path segment; whitelist
+        // characters are URL-unreserved, so no further encoding is needed.
+        validateChildId(childId);
         List<KidsnoteReportImage> result = new ArrayList<>();
-        JsonNode reports = root.path("reports");
-        if (!reports.isArray()) {
-            return result;
+        result.addAll(fetchFeed(sessionId, childId, REPORTS_SUFFIX, REPORT_ID_PREFIX, REPORT_IMAGE_ID_PREFIX, false));
+        // Some institutions do not use the album feature: a 404 there is
+        // tolerated as an empty feed (302/401/403/text/html still raise
+        // SessionExpiredException inside fetchFeed via ensureSessionAlive).
+        result.addAll(fetchFeed(sessionId, childId, ALBUMS_SUFFIX, ALBUM_ID_PREFIX, ALBUM_IMAGE_ID_PREFIX, true));
+        return result;
+    }
+
+    /**
+     * Fetches one DRF-paginated feed ({@code results} + {@code next}) with the
+     * {@code sessionid} cookie. {@code next} is resolved against the CURRENT
+     * page URL (so query-only relative refs like {@code ?page=2} keep the feed
+     * path) and followed only while it stays on the SAME scheme/host/port as
+     * the configured base URL and the {@code maxPagesPerFeed} cap is not
+     * reached; a foreign origin would leak the session cookie (SSRF), so it
+     * aborts before any request is sent.
+     */
+    private List<KidsnoteReportImage> fetchFeed(String sessionId, String childId,
+            String pathSuffix, String reportIdPrefix, String imageIdPrefix, boolean tolerateNotFound) {
+        List<KidsnoteReportImage> result = new ArrayList<>();
+        URI current = uri(CHILD_FEED_PREFIX + childId + pathSuffix);
+        for (int page = 1; page <= maxPagesPerFeed && current != null; page++) {
+            HttpResponse<String> response = sendApi(getJson(current, sessionId));
+            ensureSessionAlive(response);
+            int status = response.statusCode();
+            if (status == 404 && tolerateNotFound) {
+                return result; // feed not available for this child/institution
+            }
+            if (status != 200) {
+                throw new KidsnoteApiException("Kidsnote feed request returned an unexpected status");
+            }
+            JsonNode root = parseJson(response.body());
+            parseFeedPage(root, reportIdPrefix, imageIdPrefix, result);
+            if (page == maxPagesPerFeed) {
+                break; // safety cap: never follow `next` beyond maxPagesPerFeed pages
+            }
+            String next = textOrNull(root, "next");
+            if (next == null || next.isBlank()) {
+                break;
+            }
+            URI resolved;
+            try {
+                // M-3: resolve against the current page, not the bare base URL.
+                resolved = current.resolve(next.trim());
+            } catch (IllegalArgumentException e) {
+                throw new KidsnoteApiException("Kidsnote pagination URL is malformed");
+            }
+            requireSameOriginAsBase(resolved);
+            current = resolved;
         }
-        for (JsonNode report : reports) {
-            String reportId = textOrNull(report, "report_id");
-            Instant takenAt = parseInstant(textOrNull(report, "created_at"));
-            JsonNode images = report.path("images");
+        return result;
+    }
+
+    /** Parses one DRF page: {@code results[]} with {@code attached_images[]}. */
+    private static void parseFeedPage(JsonNode root, String reportIdPrefix, String imageIdPrefix,
+            List<KidsnoteReportImage> out) {
+        JsonNode results = root.path("results");
+        if (!results.isArray()) {
+            return;
+        }
+        for (JsonNode item : results) {
+            String rawId = textOrNull(item, "id");
+            String reportId = (rawId == null || rawId.isBlank()) ? null : reportIdPrefix + rawId;
+            String created = textOrNull(item, "created");
+            if (created == null) {
+                created = textOrNull(item, "created_at");
+            }
+            Instant takenAt = parseInstant(created);
+            JsonNode images = item.path("attached_images");
             if (!images.isArray()) {
                 continue;
             }
             for (JsonNode image : images) {
-                String imageId = textOrNull(image, "image_id");
-                String url = textOrNull(image, "url");
-                if (imageId == null || imageId.isBlank() || url == null || url.isBlank()) {
+                String imageId = textOrNull(image, "id"); // number or string
+                if (imageId == null || imageId.isBlank()) {
                     continue; // skip malformed entries without echoing them
+                }
+                String url = textOrNull(image, "original");
+                if (url == null || url.isBlank()) {
+                    url = textOrNull(image, "large");
+                }
+                if (url == null || url.isBlank()) {
+                    url = textOrNull(image, "url");
+                }
+                if (url == null || url.isBlank()) {
+                    continue;
                 }
                 URI imageUrl;
                 try {
@@ -189,11 +356,91 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
                 } catch (IllegalArgumentException e) {
                     continue; // never echo the signed URL
                 }
-                result.add(new KidsnoteReportImage(
-                        reportId, imageId, imageUrl, takenAt, textOrNull(image, "original_file_name")));
+                String fileName = textOrNull(image, "original_file_name");
+                if (fileName == null || fileName.isBlank()) {
+                    fileName = lastPathSegment(imageUrl);
+                }
+                // M-1: namespaced, filesystem-safe image id (report_ / album_).
+                out.add(new KidsnoteReportImage(reportId, imageIdPrefix + imageId, imageUrl, takenAt, fileName));
             }
         }
-        return result;
+    }
+
+    /**
+     * M-2: whitelist validation — only {@code [A-Za-z0-9_-]+} is a legal child
+     * id. This rejects null/blank, lone dots ({@code .}, {@code ..}), path
+     * separators ({@code /}, {@code \}), query/fragment markers
+     * ({@code ?}, {@code #}), whitespace and control characters
+     * ({@code \r}, {@code \n}, {@code \0}, ...), all without echoing the value.
+     */
+    private static void validateChildId(String childId) {
+        if (childId == null || !CHILD_ID_PATTERN.matcher(childId).matches()) {
+            throw new KidsnoteApiException("Kidsnote child id is invalid");
+        }
+    }
+
+    /**
+     * Cookie-leak / SSRF guard for pagination (M-3): the {@code sessionid}
+     * cookie may only ever be sent to the configured kidsnote origin. Scheme,
+     * host and port (with default-port normalization) must match the base URL
+     * exactly; candidates with a null host or a {@code userinfo} component are
+     * rejected outright. Package-private for direct unit tests.
+     */
+    void requireSameOriginAsBase(URI candidate) {
+        if (baseUri.getHost() == null || candidate.getHost() == null
+                || candidate.getRawUserInfo() != null
+                || !equalsIgnoreCase(baseUri.getScheme(), candidate.getScheme())
+                || !equalsIgnoreCase(baseUri.getHost(), candidate.getHost())
+                || effectivePort(baseUri) != effectivePort(candidate)) {
+            throw new KidsnoteApiException("Kidsnote pagination URL points outside the configured host");
+        }
+    }
+
+    private static int effectivePort(URI uri) {
+        if (uri.getPort() != -1) {
+            return uri.getPort();
+        }
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        return switch (scheme) {
+            case "https" -> 443;
+            case "http" -> 80;
+            default -> -1;
+        };
+    }
+
+    private static boolean equalsIgnoreCase(String a, String b) {
+        return a == null ? b == null : a.equalsIgnoreCase(b);
+    }
+
+    private static String lastPathSegment(URI uri) {
+        String path = uri.getPath();
+        if (path == null || path.isBlank()) {
+            return null;
+        }
+        int idx = path.lastIndexOf('/');
+        String segment = idx >= 0 ? path.substring(idx + 1) : path;
+        return segment.isBlank() ? null : segment;
+    }
+
+    private URI uri(String path) {
+        try {
+            return URI.create(baseUrl + path);
+        } catch (IllegalArgumentException e) {
+            throw new KidsnoteApiException("Kidsnote request URL could not be built");
+        }
+    }
+
+    private static HttpRequest getJson(URI uri, String sessionId) {
+        try {
+            return HttpRequest.newBuilder(uri)
+                    .timeout(REQUEST_TIMEOUT)
+                    .header("Cookie", "sessionid=" + sessionId)
+                    .header("Accept", "application/json")
+                    .GET()
+                    .build();
+        } catch (IllegalArgumentException e) {
+            throw new KidsnoteApiException("Kidsnote API request could not be built");
+        }
     }
 
     @Override
@@ -312,7 +559,15 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
         }
     }
 
-    /** Extracts the {@code sessionid} value from raw {@code Set-Cookie} header values without storing it anywhere. */
+    /**
+     * Extracts the {@code sessionid} value from raw {@code Set-Cookie} header
+     * values without storing it anywhere. Low-2 (RFC 6265): only the FIRST
+     * {@code cookie-pair} of each header is inspected ({@code split(";", 2)}),
+     * so attributes like {@code Path=/} or {@code Max-Age=0} can never be
+     * mistaken for the cookie value; the name must be {@code sessionid}
+     * (case-insensitive) and the trimmed value (surrounding quotes removed)
+     * must be non-empty.
+     */
     private static String parseSessionIdFromSetCookie(List<String> setCookieHeaders) {
         if (setCookieHeaders == null) {
             return null;
@@ -321,14 +576,21 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
             if (header == null) {
                 continue;
             }
-            for (String part : header.split(";")) {
-                String trimmed = part.trim();
-                if (trimmed.startsWith("sessionid=")) {
-                    String value = trimmed.substring("sessionid=".length()).trim();
-                    if (!value.isEmpty()) {
-                        return value;
-                    }
-                }
+            String firstPair = header.split(";", 2)[0];
+            int eq = firstPair.indexOf('=');
+            if (eq < 0) {
+                continue;
+            }
+            String name = firstPair.substring(0, eq).trim();
+            if (!"sessionid".equalsIgnoreCase(name)) {
+                continue;
+            }
+            String value = firstPair.substring(eq + 1).trim();
+            if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+                value = value.substring(1, value.length() - 1);
+            }
+            if (!value.isEmpty()) {
+                return value;
             }
         }
         return null;

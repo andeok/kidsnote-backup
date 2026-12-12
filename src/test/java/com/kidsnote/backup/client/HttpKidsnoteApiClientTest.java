@@ -2,6 +2,7 @@ package com.kidsnote.backup.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -14,9 +15,10 @@ import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -32,14 +34,23 @@ import com.kidsnote.backup.config.HttpClientConfig;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
  * Unit tests for {@link HttpKidsnoteApiClient} against a LOCAL
- * {@link HttpServer} stub (zero external network calls):
- * Redirect.NEVER session-expiry detection, 401/403/HTML handling, JSON
- * parsing, cookie-free + stateless CDN downloads (C-1: no shared cookie jar),
- * SSRF guard + download size cap (H-6), and credential non-leakage.
+ * {@link HttpServer} stub that mirrors the live kidsnote web API endpoints
+ * ({@code /api/web/login}, {@code /api/v1/me/info}, {@code /api/v1/children/},
+ * {@code /api/v1_2/children/{id}/reports/}, {@code /api/v1_2/children/{id}/albums/}).
+ * Zero external network calls.
+ *
+ * <p>Covered: JSON login + {@code Set-Cookie: sessionid} extraction, child-id
+ * resolution via me/info (+ children/ fallback), 400/redirect/401/403/HTML
+ * session-expiry mapping, reports+albums collection with DRF pagination and
+ * the max-pages cap, foreign-origin {@code next} blocking (cookie never sent
+ * off-origin), albums-404 tolerance, child-id path-traversal rejection,
+ * Redirect.NEVER, cookie-free + stateless CDN downloads (C-1), SSRF guard +
+ * download size cap (H-6), and credential/session non-leakage.</p>
  */
 class HttpKidsnoteApiClientTest {
 
@@ -52,25 +63,53 @@ class HttpKidsnoteApiClientTest {
     private HttpKidsnoteApiClient client;
     private BackupProperties properties;
 
-    private final AtomicInteger apiHits = new AtomicInteger();
+    // ---- hit counters / request capture ----
+    private final AtomicInteger loginHits = new AtomicInteger();
+    private final AtomicInteger meInfoHits = new AtomicInteger();
+    private final AtomicInteger childrenHits = new AtomicInteger();
+    private final AtomicInteger reportsHits = new AtomicInteger();
+    private final AtomicInteger albumsHits = new AtomicInteger();
     private final AtomicInteger redirectTargetHits = new AtomicInteger();
     private final AtomicInteger cdnHits = new AtomicInteger();
-    private final AtomicReference<String> lastCdnCookieHeader = new AtomicReference<>("<unset>");
-    private final AtomicReference<String> lastReportsCookieHeader = new AtomicReference<>();
     private final AtomicReference<String> lastLoginBody = new AtomicReference<>();
-    private final AtomicReference<String> lastLoginSetCookie = new AtomicReference<>();
+    private final AtomicReference<String> lastLoginContentType = new AtomicReference<>();
+    private final AtomicReference<String> lastLoginAccept = new AtomicReference<>();
+    private final AtomicReference<String> lastLoginRequestCookie = new AtomicReference<>("<unset>");
+    private final AtomicReference<String> lastMeInfoCookie = new AtomicReference<>();
+    private final AtomicReference<String> lastChildrenCookie = new AtomicReference<>();
+    private final AtomicReference<String> lastReportsCookie = new AtomicReference<>();
+    private final AtomicReference<String> lastAlbumsCookie = new AtomicReference<>();
+    private final AtomicReference<String> lastReportsPath = new AtomicReference<>();
+    private final List<String> reportsPageCookies = new CopyOnWriteArrayList<>();
+    private final AtomicReference<String> lastCdnCookieHeader = new AtomicReference<>("<unset>");
 
-    // stub controls (reset per test)
-    private volatile int stubReportsStatus = 200;
-    private volatile String stubReportsBody = "{\"reports\":[]}";
-    private volatile boolean stubReportsRedirect = false;
-    private volatile boolean stubReportsHtml = false;
-    private volatile int stubCdnStatus = 200;
+    // ---- stub controls (reset per test) ----
     private volatile int stubLoginStatus = 200;
     private volatile String stubLoginContentType = "application/json";
     private volatile String stubLoginBody = "{}";
-    private volatile String stubLoginSetCookieHeader = null;
+    private volatile List<String> stubLoginSetCookieHeaders =
+            List.of("sessionid=sess-SECRET-A; Path=/; HttpOnly");
+    private volatile int stubMeInfoStatus = 200;
+    private volatile String stubMeInfoContentType = "application/json";
+    private volatile String stubMeInfoBody = "{\"children\":[{\"id\": 1001}]}";
+    private volatile boolean stubMeInfoRedirect = false;
+    private volatile int stubChildrenStatus = 200;
+    private volatile String stubChildrenContentType = "application/json";
+    private volatile String stubChildrenBody = "{\"results\":[]}";
+    private volatile Integer reportsForceStatus = null; // e.g. 302/401/403/500 overrides page bodies
+    private volatile boolean reportsRedirect = false;
+    private volatile boolean reportsHtml = false;
+    private volatile Integer albumsForceStatus = null;
+    private volatile boolean albumsRedirect = false;
+    private volatile boolean albumsHtml = false;
+    /** rawQuery -> 200-body for the reports feed ("page_size=20" is page 1). */
+    private final Map<String, String> reportsBodiesByQuery = new ConcurrentHashMap<>();
+    private final Map<String, String> albumsBodiesByQuery = new ConcurrentHashMap<>();
+    private volatile String reportsDefaultBody = "{\"results\":[],\"next\":null}";
+    private volatile String albumsDefaultBody = "{\"results\":[],\"next\":null}";
+    private volatile int stubCdnStatus = 200;
 
+    private static final String PAGE1_QUERY = "page_size=20";
     private static final byte[] CDN_BYTES = "fake-jpeg-bytes-0123456789".getBytes(StandardCharsets.UTF_8);
 
     @BeforeEach
@@ -80,17 +119,56 @@ class HttpKidsnoteApiClientTest {
         server.setExecutor(executor);
         base = "http://127.0.0.1:" + server.getAddress().getPort();
 
-        server.createContext("/api/v2/reports", exchange -> {
-            apiHits.incrementAndGet();
-            lastReportsCookieHeader.set(exchange.getRequestHeaders().getFirst("Cookie"));
-            if (stubReportsRedirect) {
+        server.createContext("/api/web/login", exchange -> {
+            loginHits.incrementAndGet();
+            lastLoginBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            lastLoginContentType.set(exchange.getRequestHeaders().getFirst("Content-Type"));
+            lastLoginAccept.set(exchange.getRequestHeaders().getFirst("Accept"));
+            lastLoginRequestCookie.set(exchange.getRequestHeaders().getFirst("Cookie"));
+            for (String setCookie : stubLoginSetCookieHeaders) {
+                exchange.getResponseHeaders().add("Set-Cookie", setCookie);
+            }
+            if (stubLoginStatus >= 300 && stubLoginStatus < 400) {
+                // Low-3: a real 3xx must carry a Location header so that
+                // redirectTargetHits == 0 actually proves the client did not follow it.
+                exchange.getResponseHeaders().set("Location", "/redirected");
+            }
+            respond(exchange, stubLoginStatus, stubLoginContentType, stubLoginBody.getBytes(StandardCharsets.UTF_8));
+        });
+        server.createContext("/api/v1/me/info", exchange -> {
+            meInfoHits.incrementAndGet();
+            lastMeInfoCookie.set(exchange.getRequestHeaders().getFirst("Cookie"));
+            if (stubMeInfoRedirect) {
                 exchange.getResponseHeaders().set("Location", "/redirected");
                 exchange.sendResponseHeaders(302, -1);
                 exchange.close();
                 return;
             }
-            String contentType = stubReportsHtml ? "text/html; charset=UTF-8" : "application/json";
-            respond(exchange, stubReportsStatus, contentType, stubReportsBody.getBytes(StandardCharsets.UTF_8));
+            respond(exchange, stubMeInfoStatus, stubMeInfoContentType, stubMeInfoBody.getBytes(StandardCharsets.UTF_8));
+        });
+        server.createContext("/api/v1/children/", exchange -> {
+            childrenHits.incrementAndGet();
+            lastChildrenCookie.set(exchange.getRequestHeaders().getFirst("Cookie"));
+            respond(exchange, stubChildrenStatus, stubChildrenContentType, stubChildrenBody.getBytes(StandardCharsets.UTF_8));
+        });
+        server.createContext("/api/v1_2/children/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            String cookie = exchange.getRequestHeaders().getFirst("Cookie");
+            if (path.contains("/reports/")) {
+                reportsHits.incrementAndGet();
+                lastReportsCookie.set(cookie);
+                lastReportsPath.set(path);
+                reportsPageCookies.add(cookie);
+                handleFeed(exchange, reportsForceStatus, reportsRedirect, reportsHtml,
+                        reportsBodiesByQuery, reportsDefaultBody);
+            } else if (path.contains("/albums/")) {
+                albumsHits.incrementAndGet();
+                lastAlbumsCookie.set(cookie);
+                handleFeed(exchange, albumsForceStatus, albumsRedirect, albumsHtml,
+                        albumsBodiesByQuery, albumsDefaultBody);
+            } else {
+                respond(exchange, 404, "application/json", "{}".getBytes(StandardCharsets.UTF_8));
+            }
         });
         server.createContext("/redirected", exchange -> {
             redirectTargetHits.incrementAndGet();
@@ -119,15 +197,6 @@ class HttpKidsnoteApiClientTest {
                 respond(exchange, stubCdnStatus, "text/plain", "err".getBytes(StandardCharsets.UTF_8));
             }
         });
-        server.createContext("/api/v2/login", exchange -> {
-            String requestBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            lastLoginBody.set(requestBody);
-            if (stubLoginSetCookieHeader != null) {
-                exchange.getResponseHeaders().set("Set-Cookie", stubLoginSetCookieHeader);
-            }
-            lastLoginSetCookie.set(exchange.getRequestHeaders().getFirst("Cookie"));
-            respond(exchange, stubLoginStatus, stubLoginContentType, stubLoginBody.getBytes(StandardCharsets.UTF_8));
-        });
         server.start();
 
         properties = new BackupProperties();
@@ -155,66 +224,541 @@ class HttpKidsnoteApiClientTest {
         }
     }
 
-    @Test
-    void redirect302IsNotFollowedAndRaisesSessionExpiredImmediately() {
-        stubReportsRedirect = true;
-        SessionExpiredException e = assertThrows(SessionExpiredException.class,
-                () -> client.fetchReportImages("sess-SECRET-A", "child-SECRET-B"));
-        assertEquals(1, apiHits.get(), "Redirect.NEVER must not follow the 302");
-        assertEquals(0, redirectTargetHits.get(), "the redirect target must never be requested");
-        assertFalse(e.getMessage().contains("sess-SECRET-A"));
-        assertFalse(e.getMessage().contains("child-SECRET-B"));
-    }
-
-    @Test
-    void unauthorizedAndForbiddenRaiseSessionExpired() {
-        for (int status : new int[] {401, 403}) {
-            apiHits.set(0);
-            stubReportsStatus = status;
-            assertThrows(SessionExpiredException.class,
-                    () -> client.fetchReportImages("sess-SECRET-A", "child-SECRET-B"),
-                    "status " + status + " must raise SessionExpiredException");
-            assertEquals(1, apiHits.get());
+    private static void handleFeed(HttpExchange exchange, Integer forceStatus, boolean redirect, boolean html,
+            Map<String, String> bodiesByQuery, String defaultBody) throws IOException {
+        if (redirect) {
+            exchange.getResponseHeaders().set("Location", "/redirected");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+            return;
         }
+        if (forceStatus != null) {
+            respond(exchange, forceStatus, html ? "text/html; charset=UTF-8" : "application/json",
+                    "{}".getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        String query = exchange.getRequestURI().getRawQuery();
+        String body = bodiesByQuery.getOrDefault(query == null ? "" : query, defaultBody);
+        respond(exchange, 200, html ? "text/html; charset=UTF-8" : "application/json",
+                body.getBytes(StandardCharsets.UTF_8));
+    }
+
+    // ---------- login + child id resolution ----------
+
+    @Test
+    void loginSendsJsonBodyAndResolvesChildIdFromMeInfoChildrenArray() throws Exception {
+        stubMeInfoBody = "{\"children\":[{\"id\": 1001, \"name\":\"kid\"}]}";
+
+        KidsnoteSession session = client.login("user@example.com", "pw-SECRET-2");
+
+        assertEquals("sess-SECRET-A", session.sessionId(), "sessionid must come from the Set-Cookie header");
+        assertEquals("1001", session.childId(), "numeric children[0].id must be read via asText()");
+        // request shape: JSON body with both credentials, JSON headers, no cookie on login
+        JsonNode sent = new ObjectMapper().readTree(lastLoginBody.get());
+        assertEquals("user@example.com", sent.get("username").asText());
+        assertEquals("pw-SECRET-2", sent.get("password").asText());
+        assertEquals("application/json", lastLoginContentType.get());
+        assertEquals("application/json", lastLoginAccept.get());
+        assertNull(lastLoginRequestCookie.get(), "the login request itself must not carry a Cookie header");
+        // child id was resolved via me/info with the session cookie
+        assertEquals(1, loginHits.get());
+        assertEquals(1, meInfoHits.get());
+        assertEquals(0, childrenHits.get(), "children/ fallback must not be called when me/info has children");
+        assertEquals("sessionid=sess-SECRET-A", lastMeInfoCookie.get());
+        // masking
+        assertFalse(session.toString().contains("sess-SECRET-A"));
+        assertFalse(session.toString().contains("1001"));
     }
 
     @Test
-    void htmlResponseRaisesSessionExpired() {
-        // reports endpoint with HTML content type
-        stubReportsHtml = true;
-        stubReportsBody = "<html></html>";
-        assertThrows(SessionExpiredException.class,
-                () -> client.fetchReportImages("sess-SECRET-A", "child-SECRET-B"));
+    void loginFallsBackToChildrenResultsWhenMeInfoHasNoChildren() {
+        stubMeInfoBody = "{\"user\":{\"id\":5}}"; // no children field
+        stubChildrenBody = "{\"results\":[{\"id\":\"child-77\"}]}";
 
-        // login endpoint with HTML content type
+        KidsnoteSession session = client.login("u", "p");
+
+        assertEquals("child-77", session.childId());
+        assertEquals(1, meInfoHits.get());
+        assertEquals(1, childrenHits.get());
+        assertEquals("sessionid=sess-SECRET-A", lastChildrenCookie.get());
+    }
+
+    @Test
+    void loginFallsBackToChildrenRootArrayWhenMeInfoChildrenIsEmpty() {
+        stubMeInfoBody = "{\"children\":[]}";
+        stubChildrenBody = "[{\"id\": 42}]";
+
+        KidsnoteSession session = client.login("u", "p");
+
+        assertEquals("42", session.childId(), "root-array form of /api/v1/children/ must be supported");
+        assertEquals(1, childrenHits.get());
+    }
+
+    @Test
+    void loginUsesChildIdFallbacksInMeInfo() {
+        stubMeInfoBody = "{\"children\":[{\"enrollment\":{\"child_id\":\"c-enroll\"}}]}";
+        assertEquals("c-enroll", client.login("u", "p").childId(), "enrollment.child_id fallback");
+
+        stubMeInfoBody = "{\"child_id\":\"c-root\"}";
+        assertEquals("c-root", client.login("u", "p").childId(), "root child_id fallback");
+    }
+
+    @Test
+    void loginParsesSessionIdFromJsonBodyWhenNoSetCookie() {
+        stubLoginSetCookieHeaders = List.of();
+        stubLoginBody = "{\"session_id\":\"sess-json-1\"}";
+        stubMeInfoBody = "{\"children\":[{\"id\":7}]}";
+
+        KidsnoteSession session = client.login("u", "p");
+
+        assertEquals("sess-json-1", session.sessionId(), "JSON session_id is the fallback");
+        assertEquals("7", session.childId());
+        assertEquals("sessionid=sess-json-1", lastMeInfoCookie.get());
+    }
+
+    @Test
+    void loginWithoutAnySessionMaterialFails() {
+        stubLoginSetCookieHeaders = List.of();
+        stubLoginBody = "{}";
+        KidsnoteApiException e = assertThrows(KidsnoteApiException.class, () -> client.login("u", "p"));
+        assertEquals("Kidsnote login response is missing session material", e.getMessage(),
+                "static message only — no credentials echoed");
+        assertEquals(0, meInfoHits.get(), "no child-id lookup without a session");
+    }
+
+    @Test
+    void loginWhenAccountHasNoLinkedChildThrows() {
+        stubMeInfoBody = "{}";
+        stubChildrenBody = "{\"results\":[]}";
+        KidsnoteApiException e = assertThrows(KidsnoteApiException.class, () -> client.login("u", "p"));
+        assertEquals("Kidsnote account has no linked child", e.getMessage());
+
+        stubChildrenBody = "[]";
+        assertThrows(KidsnoteApiException.class, () -> client.login("u", "p"));
+    }
+
+    @Test
+    void loginBadCredentials400RaisesSessionExpiredWithoutLeakingCredentials() {
+        stubLoginStatus = 400;
+        stubLoginBody = "{\"err_code\":\"invalid_login\"}";
+
+        SessionExpiredException e = assertThrows(SessionExpiredException.class,
+                () -> client.login("user@example.com", "pw-SECRET-2"));
+        assertFalse(e.getMessage().contains("user@example.com"));
+        assertFalse(e.getMessage().contains("pw-SECRET-2"));
+        assertEquals(1, loginHits.get());
+        assertEquals(0, meInfoHits.get(), "no child-id lookup after a failed login");
+    }
+
+    @Test
+    void loginAuthFailureStatusesRaiseSessionExpiredAndAreNeverFollowed() {
+        for (int status : new int[] {301, 302, 303, 307, 308, 400, 401, 403}) {
+            loginHits.set(0);
+            redirectTargetHits.set(0);
+            stubLoginStatus = status;
+            assertThrows(SessionExpiredException.class, () -> client.login("u", "p"),
+                    "login status " + status + " must raise SessionExpiredException");
+            assertEquals(1, loginHits.get());
+            assertEquals(0, redirectTargetHits.get(), "Redirect.NEVER: redirect target must not be requested");
+        }
+        // HTML login page also means the session/auth flow is gone
         stubLoginStatus = 200;
         stubLoginContentType = "text/html; charset=UTF-8";
         stubLoginBody = "<html>login page</html>";
         assertThrows(SessionExpiredException.class, () -> client.login("u", "p"));
+        // 5xx is a protocol error, not a session expiry
+        stubLoginStatus = 503;
+        stubLoginContentType = "application/json";
+        KidsnoteApiException serverError = assertThrows(KidsnoteApiException.class, () -> client.login("u", "p"));
+        assertFalse(serverError.getMessage().contains("pw-SECRET-2"));
     }
 
     @Test
-    void parsesReportImagesFromJson() {
-        stubReportsBody = """
-                {"reports":[{"report_id":"r-1","created_at":"2026-05-20T15:30:00+09:00",
-                  "images":[
-                    {"image_id":"img-1","url":"http://127.0.0.1:1/cdn/a.jpg","original_file_name":"DSC_0001.jpg"},
-                    {"image_id":"img-2","url":"http://127.0.0.1:1/cdn/b.jpg","original_file_name":"DSC_0002.jpg"}
-                  ]},
-                 {"report_id":"r-2","created_at":"2026-05-19T09:00:00+09:00","images":[]}]}
-                """;
-        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-SECRET-B");
-        assertEquals(2, images.size());
-        KidsnoteReportImage first = images.get(0);
-        assertEquals("r-1", first.reportId());
-        assertEquals("img-1", first.imageId());
-        assertEquals(URI.create("http://127.0.0.1:1/cdn/a.jpg"), first.imageUrl());
-        assertEquals(Instant.parse("2026-05-20T06:30:00Z"), first.takenAt());
-        assertEquals("DSC_0001.jpg", first.originalFileName());
-        assertFalse(first.toString().contains("cdn/a.jpg"), "toString must mask the signed image URL");
-        // the session cookie is attached explicitly per request (stateless client)
-        assertEquals("sessionid=sess-SECRET-A", lastReportsCookieHeader.get());
+    void meInfoRedirectAndChildrenUnauthorizedRaiseSessionExpiredDuringLogin() {
+        stubMeInfoRedirect = true;
+        assertThrows(SessionExpiredException.class, () -> client.login("u", "p"));
+        assertEquals(1, loginHits.get());
+        assertEquals(1, meInfoHits.get());
+        assertEquals(0, redirectTargetHits.get(), "me/info redirect must not be followed");
+
+        stubMeInfoRedirect = false;
+        stubMeInfoBody = "{}"; // forces the children/ fallback
+        stubChildrenStatus = 401;
+        assertThrows(SessionExpiredException.class, () -> client.login("u", "p"));
+        assertEquals(1, childrenHits.get());
     }
+
+    @Test
+    void blankCredentialsAreRejectedWithoutEchoingInput() {
+        assertThrows(IllegalArgumentException.class, () -> client.login(null, "x"));
+        assertThrows(IllegalArgumentException.class, () -> client.login("u", " "));
+        assertThrows(IllegalArgumentException.class, () -> client.login("u", null));
+        assertEquals(0, loginHits.get(), "no request may be sent for blank credentials");
+    }
+
+    // ---------- reports + albums collection ----------
+
+    @Test
+    void fetchReportImagesCombinesReportsAndAlbumsWithPrefixesAndAttachedImages() {
+        reportsBodiesByQuery.put(PAGE1_QUERY, """
+                {"results":[
+                  {"id":101,"created":"2026-05-20T15:30:00+09:00","attached_images":[
+                    {"id":9001,"original":"http://127.0.0.1:1/cdn/a.jpg?sig=SECRET","original_file_name":"DSC_0001.jpg"},
+                    {"id":"9002","large":"http://127.0.0.1:1/cdn/b.jpg"},
+                    {"id":9003,"url":"http://127.0.0.1:1/cdn/c.jpg"},
+                    {"id":9004,"original":"http://127.0.0.1:1/cdn/d.jpg"},
+                    {"id":"","original":"http://127.0.0.1:1/cdn/skip-blank-id.jpg"},
+                    {"id":9005,"original":"ht tp://invalid uri with spaces"}
+                  ]},
+                  {"id":"102","created_at":"2026-05-19T09:00:00Z","attached_images":[
+                    {"id":9006,"original":"http://127.0.0.1:1/cdn/e.jpg"}
+                  ]}
+                ],"next":null}
+                """);
+        albumsBodiesByQuery.put(PAGE1_QUERY, """
+                {"results":[
+                  {"id":201,"created":"2026-05-18T10:00:00+09:00","attached_images":[
+                    {"id":9101,"original":"http://127.0.0.1:1/cdn/album1.jpg","original_file_name":"ALBUM.jpg"}
+                  ]}
+                ],"next":null}
+                """);
+
+        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-1");
+
+        assertEquals(6, images.size(), "5 report images + 1 album image (blank id / invalid URI skipped)");
+
+        KidsnoteReportImage first = images.get(0);
+        assertEquals("report:101", first.reportId());
+        assertEquals("report_9001", first.imageId(), "numeric id via asText(), namespaced with report_ (M-1)");
+        assertEquals(URI.create("http://127.0.0.1:1/cdn/a.jpg?sig=SECRET"), first.imageUrl());
+        assertEquals(java.time.Instant.parse("2026-05-20T06:30:00Z"), first.takenAt());
+        assertEquals("DSC_0001.jpg", first.originalFileName());
+        assertFalse(first.toString().contains("sig=SECRET"), "toString must mask the signed image URL");
+        assertTrue(first.imageId().matches("^[A-Za-z0-9_-]+$"), "image id must stay filesystem-safe");
+
+        assertEquals("report:101", images.get(1).reportId());
+        assertEquals("report_9002", images.get(1).imageId(), "string id via asText(), namespaced");
+        assertEquals(URI.create("http://127.0.0.1:1/cdn/b.jpg"), images.get(1).imageUrl(), "large fallback");
+        assertEquals("b.jpg", images.get(1).originalFileName(), "file name falls back to the URL path segment");
+
+        assertEquals(URI.create("http://127.0.0.1:1/cdn/c.jpg"), images.get(2).imageUrl(), "url fallback");
+        assertEquals("c.jpg", images.get(2).originalFileName());
+        assertEquals("d.jpg", images.get(3).originalFileName());
+
+        assertEquals("report:102", images.get(4).reportId(), "string report id");
+        assertEquals(java.time.Instant.parse("2026-05-19T09:00:00Z"), images.get(4).takenAt(), "created_at fallback");
+
+        assertEquals("album:201", images.get(5).reportId(), "album prefix");
+        assertEquals("album_9101", images.get(5).imageId(), "album image id namespaced with album_ (M-1)");
+        assertEquals("ALBUM.jpg", images.get(5).originalFileName());
+
+        // both feeds were queried on the encoded child path with the explicit session cookie
+        assertEquals("/api/v1_2/children/child-1/reports/", lastReportsPath.get());
+        assertEquals("sessionid=sess-SECRET-A", lastReportsCookie.get());
+        assertEquals("sessionid=sess-SECRET-A", lastAlbumsCookie.get());
+        assertEquals(1, reportsHits.get());
+        assertEquals(1, albumsHits.get());
+    }
+
+    @Test
+    void paginationFollowsNextWithinMaxPagesAndSendsCookieOnEveryPage() {
+        properties.setKidsnoteMaxPagesPerFeed(3);
+        client = newClient(new HttpClientConfig().kidsnoteApiHttpClient(), new HttpClientConfig().cdnDownloadHttpClient());
+        String page2 = base + "/api/v1_2/children/child-1/reports/?page=2&page_size=20";
+        String page3Relative = "/api/v1_2/children/child-1/reports/?page=3&page_size=20"; // path-absolute next
+        String page4 = base + "/api/v1_2/children/child-1/reports/?page=4&page_size=20";
+        reportsBodiesByQuery.put(PAGE1_QUERY,
+                "{\"results\":[{\"id\":1,\"attached_images\":[{\"id\":11,\"original\":\"http://127.0.0.1:1/cdn/p1.jpg\"}]}],"
+                        + "\"next\":\"" + page2 + "\"}");
+        reportsBodiesByQuery.put("page=2&page_size=20",
+                "{\"results\":[{\"id\":2,\"attached_images\":[{\"id\":12,\"original\":\"http://127.0.0.1:1/cdn/p2.jpg\"}]}],"
+                        + "\"next\":\"" + page3Relative + "\"}");
+        reportsBodiesByQuery.put("page=3&page_size=20",
+                "{\"results\":[{\"id\":3,\"attached_images\":[{\"id\":13,\"original\":\"http://127.0.0.1:1/cdn/p3.jpg\"}]}],"
+                        + "\"next\":\"" + page4 + "\"}");
+        reportsBodiesByQuery.put("page=4&page_size=20",
+                "{\"results\":[{\"id\":4,\"attached_images\":[{\"id\":14,\"original\":\"http://127.0.0.1:1/cdn/p4.jpg\"}]}],"
+                        + "\"next\":null}");
+
+        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-1");
+
+        assertEquals(3, reportsHits.get(), "maxPages=3: pages 1-3 fetched, page 4 must NOT be requested");
+        assertEquals(3, images.size());
+        assertEquals("report:1", images.get(0).reportId());
+        assertEquals("report:2", images.get(1).reportId());
+        assertEquals("report:3", images.get(2).reportId());
+        assertTrue(reportsPageCookies.stream().allMatch("sessionid=sess-SECRET-A"::equals),
+                "every paginated page must carry the explicit session cookie");
+        assertEquals(3, reportsPageCookies.size());
+
+        // tighten the cap: maxPages=2 stops after page 2 even though page 2 has a next
+        properties.setKidsnoteMaxPagesPerFeed(2);
+        client = newClient(new HttpClientConfig().kidsnoteApiHttpClient(), new HttpClientConfig().cdnDownloadHttpClient());
+        reportsHits.set(0);
+        reportsPageCookies.clear();
+        images = client.fetchReportImages("sess-SECRET-A", "child-1");
+        assertEquals(2, reportsHits.get(), "maxPages=2 cap must be respected");
+        assertEquals(2, images.size());
+    }
+
+    @Test
+    void paginationToForeignOriginIsBlockedBeforeAnyRequestAndCookieIsNeverSent() {
+        reportsBodiesByQuery.put(PAGE1_QUERY,
+                "{\"results\":[{\"id\":1,\"attached_images\":[]}],\"next\":\"https://evil.example/steal?page=2\"}");
+
+        int hitsBefore = reportsHits.get();
+        KidsnoteApiException e = assertThrows(KidsnoteApiException.class,
+                () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+
+        assertEquals("Kidsnote pagination URL points outside the configured host", e.getMessage());
+        assertFalse(e.getMessage().contains("evil.example"), "the foreign URL must not be echoed");
+        assertFalse(e.getMessage().contains("sess-SECRET-A"), "the session id must not be echoed");
+        assertEquals(hitsBefore + 1, reportsHits.get(),
+                "only page 1 was fetched; the off-origin next URL was never requested (no cookie leaked)");
+
+        // same host but different port is also a different origin
+        reportsBodiesByQuery.put(PAGE1_QUERY,
+                "{\"results\":[],\"next\":\"http://127.0.0.1:1/api/v1_2/children/child-1/reports/?page=2\"}");
+        reportsHits.set(0);
+        assertThrows(KidsnoteApiException.class, () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+        assertEquals(1, reportsHits.get());
+
+        // scheme mismatch (https vs the http base) is blocked as well
+        int port = server.getAddress().getPort();
+        reportsBodiesByQuery.put(PAGE1_QUERY,
+                "{\"results\":[],\"next\":\"https://127.0.0.1:" + port + "/api/v1_2/children/child-1/reports/?page=2\"}");
+        reportsHits.set(0);
+        assertThrows(KidsnoteApiException.class, () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+        assertEquals(1, reportsHits.get());
+    }
+
+    @Test
+    void albums404IsToleratedButAlbums401_403_302AndHtmlRaiseSessionExpired() {
+        reportsBodiesByQuery.put(PAGE1_QUERY,
+                "{\"results\":[{\"id\":1,\"attached_images\":[{\"id\":11,\"original\":\"http://127.0.0.1:1/cdn/p1.jpg\"}]}],\"next\":null}");
+
+        // 404 on albums -> empty album list, report results returned normally
+        albumsForceStatus = 404;
+        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-1");
+        assertEquals(1, images.size());
+        assertEquals("report:1", images.get(0).reportId());
+        assertEquals(1, albumsHits.get());
+
+        // 401 / 403 on albums -> SessionExpiredException (never swallowed as empty)
+        for (int status : new int[] {401, 403}) {
+            albumsForceStatus = status;
+            SessionExpiredException e = assertThrows(SessionExpiredException.class,
+                    () -> client.fetchReportImages("sess-SECRET-A", "child-1"),
+                    "albums status " + status + " must raise SessionExpiredException");
+            assertFalse(e.getMessage().contains("sess-SECRET-A"));
+        }
+
+        // 302 on albums -> SessionExpiredException and the redirect target is never hit
+        albumsForceStatus = null;
+        albumsRedirect = true;
+        redirectTargetHits.set(0);
+        assertThrows(SessionExpiredException.class, () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+        assertEquals(0, redirectTargetHits.get(), "Redirect.NEVER must not follow the albums 302");
+
+        // 200 with text/html on albums -> SessionExpiredException
+        albumsRedirect = false;
+        albumsHtml = true;
+        assertThrows(SessionExpiredException.class, () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+    }
+
+    @Test
+    void sameRawImageIdInReportsAndAlbumsGetsDistinctFilesystemSafeNamespaces() {
+        // M-1: identical raw image ids in the two feeds must not collide in
+        // the DB UNIQUE(source_id, image_id) key.
+        reportsBodiesByQuery.put(PAGE1_QUERY,
+                "{\"results\":[{\"id\":1,\"attached_images\":[{\"id\":9001,\"original\":\"http://127.0.0.1:1/cdn/r.jpg\"}]}],\"next\":null}");
+        albumsBodiesByQuery.put(PAGE1_QUERY,
+                "{\"results\":[{\"id\":2,\"attached_images\":[{\"id\":9001,\"original\":\"http://127.0.0.1:1/cdn/a.jpg\"}]}],\"next\":null}");
+
+        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-1");
+
+        assertEquals(2, images.size());
+        assertEquals("report_9001", images.get(0).imageId());
+        assertEquals("album_9001", images.get(1).imageId());
+        assertNotEquals(images.get(0).imageId(), images.get(1).imageId());
+        assertTrue(images.get(0).imageId().matches("^[A-Za-z0-9_-]+$"));
+        assertTrue(images.get(1).imageId().matches("^[A-Za-z0-9_-]+$"));
+    }
+
+    @Test
+    void queryOnlyRelativeNextKeepsTheFeedPath() {
+        // M-3: next = "?page=2&page_size=20" is resolved against the CURRENT
+        // page URL, so the /reports/ path is preserved.
+        reportsBodiesByQuery.put(PAGE1_QUERY,
+                "{\"results\":[{\"id\":1,\"attached_images\":[{\"id\":11,\"original\":\"http://127.0.0.1:1/cdn/p1.jpg\"}]}],"
+                        + "\"next\":\"?page=2&page_size=20\"}");
+        reportsBodiesByQuery.put("page=2&page_size=20",
+                "{\"results\":[{\"id\":2,\"attached_images\":[{\"id\":12,\"original\":\"http://127.0.0.1:1/cdn/p2.jpg\"}]}],\"next\":null}");
+
+        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-1");
+
+        assertEquals(2, reportsHits.get(), "the query-only relative next must be followed");
+        assertEquals("/api/v1_2/children/child-1/reports/", lastReportsPath.get(),
+                "page 2 must keep the reports feed path");
+        assertEquals(2, images.size());
+        assertEquals("report_11", images.get(0).imageId());
+        assertEquals("report_12", images.get(1).imageId());
+    }
+
+    @Test
+    void protocolRelativeAndUserinfoNextUrlsAreBlockedBeforeAnyRequest() {
+        // protocol-relative //evil.example/x inherits the scheme but changes the host
+        reportsBodiesByQuery.put(PAGE1_QUERY, "{\"results\":[],\"next\":\"//evil.example/x\"}");
+        int hitsBefore = reportsHits.get();
+        KidsnoteApiException e1 = assertThrows(KidsnoteApiException.class,
+                () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+        assertEquals("Kidsnote pagination URL points outside the configured host", e1.getMessage());
+        assertFalse(e1.getMessage().contains("evil.example"));
+        assertEquals(hitsBefore + 1, reportsHits.get(), "the protocol-relative URL was never requested");
+
+        // userinfo must be rejected even when host/port would match (M-3)
+        int port = server.getAddress().getPort();
+        reportsBodiesByQuery.put(PAGE1_QUERY,
+                "{\"results\":[],\"next\":\"http://evil@127.0.0.1:" + port + "/api/v1_2/children/child-1/reports/?page=2\"}");
+        reportsHits.set(0);
+        KidsnoteApiException e2 = assertThrows(KidsnoteApiException.class,
+                () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+        assertFalse(e2.getMessage().contains("evil@"));
+        assertEquals(1, reportsHits.get(), "a userinfo-bearing next URL must never be requested");
+    }
+
+    @Test
+    void sameOriginGuardNormalizesDefaultPortAndCaseAndRejectsForeignOrigins() {
+        // direct guard test (package-private) with a non-local base — no network involved
+        BackupProperties prodProps = new BackupProperties();
+        prodProps.setKidsnoteBaseUrl("https://www.kidsnote.com");
+        prodProps.setAllowLocalUrls(false);
+        HttpKidsnoteApiClient prodClient = new HttpKidsnoteApiClient(
+                new HttpClientConfig().kidsnoteApiHttpClient(), new HttpClientConfig().cdnDownloadHttpClient(),
+                prodProps, new ObjectMapper());
+
+        // allowed: same origin, explicit default port, upper-case scheme/host
+        prodClient.requireSameOriginAsBase(URI.create("https://www.kidsnote.com/api/x"));
+        prodClient.requireSameOriginAsBase(URI.create("https://www.kidsnote.com:443/api/x"));
+        prodClient.requireSameOriginAsBase(URI.create("HTTPS://WWW.KIDSNOTE.COM/api/x"));
+
+        // blocked: non-default port, scheme downgrade, userinfo, null host, look-alike host
+        assertThrows(KidsnoteApiException.class,
+                () -> prodClient.requireSameOriginAsBase(URI.create("https://www.kidsnote.com:8443/api/x")));
+        assertThrows(KidsnoteApiException.class,
+                () -> prodClient.requireSameOriginAsBase(URI.create("http://www.kidsnote.com/api/x")));
+        assertThrows(KidsnoteApiException.class,
+                () -> prodClient.requireSameOriginAsBase(URI.create("https://user@www.kidsnote.com/api/x")));
+        assertThrows(KidsnoteApiException.class,
+                () -> prodClient.requireSameOriginAsBase(URI.create("https://www.kidsnote.com.evil.com/api/x")));
+        assertThrows(KidsnoteApiException.class,
+                () -> prodClient.requireSameOriginAsBase(URI.create("https:///api/x"))); // null host
+    }
+
+    @Test
+    void maxPagesPerFeedZeroOrNegativeIsClampedToOnePage() {
+        reportsBodiesByQuery.put(PAGE1_QUERY,
+                "{\"results\":[{\"id\":1,\"attached_images\":[]}],\"next\":\"?page=2&page_size=20\"}");
+        for (int badMax : new int[] {0, -1}) {
+            properties.setKidsnoteMaxPagesPerFeed(badMax);
+            client = newClient(new HttpClientConfig().kidsnoteApiHttpClient(), new HttpClientConfig().cdnDownloadHttpClient());
+            reportsHits.set(0);
+            client.fetchReportImages("sess-SECRET-A", "child-1");
+            assertEquals(1, reportsHits.get(),
+                    "kidsnoteMaxPagesPerFeed=" + badMax + " must clamp to exactly one page (next never followed)");
+        }
+    }
+
+    @Test
+    void loginParsesSessionIdFromMultipleSetCookieHeadersUsingFirstPairOnly() {
+        // Low-2: csrftoken first, then an EMPTY sessionid (Max-Age=0 deletion),
+        // then the real one — the first cookie-pair of each header decides.
+        stubLoginSetCookieHeaders = List.of(
+                "csrftoken=abc; Path=/",
+                "sessionid=; Max-Age=0",
+                "sessionid=real-sess; Path=/; HttpOnly");
+        KidsnoteSession session = client.login("u", "p");
+        assertEquals("real-sess", session.sessionId());
+
+        // quoted value is unquoted; attributes after ';' are never mistaken for the value
+        stubLoginSetCookieHeaders = List.of("sessionid=\"quoted-sess\"; Path=/");
+        assertEquals("quoted-sess", client.login("u", "p").sessionId());
+
+        // only attributes / other cookies -> no session material
+        stubLoginSetCookieHeaders = List.of("csrftoken=abc; Path=/", "other=x; HttpOnly");
+        stubLoginBody = "{}";
+        assertThrows(KidsnoteApiException.class, () -> client.login("u", "p"));
+    }
+
+    @Test
+    void loginRejectsMalformedChildIdFromMeInfoAndFallsBackOnBlankEnrollment() {
+        // M-2: a path-traversal child id coming back from me/info must be
+        // rejected at login time so it can never be persisted in the DB.
+        stubMeInfoBody = "{\"children\":[{\"id\":\"../evil\"}]}";
+        KidsnoteApiException e = assertThrows(KidsnoteApiException.class, () -> client.login("u", "p"));
+        assertEquals("Kidsnote child id is invalid", e.getMessage());
+        assertFalse(e.getMessage().contains("../evil"), "the bad child id must not be echoed");
+
+        // Low-1: blank enrollment.child_id yields null -> children/ fallback runs
+        stubMeInfoBody = "{\"children\":[{\"enrollment\":{\"child_id\":\"  \"}}]}";
+        stubChildrenBody = "{\"results\":[{\"id\":\"ok-1\"}]}";
+        assertEquals("ok-1", client.login("u", "p").childId());
+        assertEquals(1, childrenHits.get());
+    }
+
+    @Test
+    void feedSessionExpiryAndServerErrors() {
+        // 302 on reports -> SessionExpiredException, redirect never followed
+        reportsRedirect = true;
+        redirectTargetHits.set(0);
+        SessionExpiredException e = assertThrows(SessionExpiredException.class,
+                () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+        assertEquals(1, reportsHits.get());
+        assertEquals(0, redirectTargetHits.get());
+        assertFalse(e.getMessage().contains("sess-SECRET-A"));
+        assertFalse(e.getMessage().contains("child-1"));
+
+        // 401/403 on reports -> SessionExpiredException
+        for (int status : new int[] {401, 403}) {
+            reportsRedirect = false;
+            reportsForceStatus = status;
+            reportsHits.set(0);
+            assertThrows(SessionExpiredException.class,
+                    () -> client.fetchReportImages("sess-SECRET-A", "child-1"),
+                    "reports status " + status + " must raise SessionExpiredException");
+            assertEquals(1, reportsHits.get());
+        }
+
+        // 200 with text/html on reports -> SessionExpiredException
+        reportsForceStatus = null;
+        reportsHtml = true;
+        assertThrows(SessionExpiredException.class, () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+
+        // 5xx on reports -> KidsnoteApiException (protocol error, not session expiry)
+        reportsHtml = false;
+        reportsForceStatus = 500;
+        KidsnoteApiException serverError = assertThrows(KidsnoteApiException.class,
+                () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+        assertFalse(serverError.getMessage().contains("sess-SECRET-A"));
+    }
+
+    @Test
+    void childIdWhitelistRejectsTraversalDotsAndControlCharsWithoutAnyRequest() {
+        // M-2: whitelist ^[A-Za-z0-9_-]+$ — lone dots, separators, markers,
+        // whitespace and control characters are all rejected.
+        String[] badIds = {"../admin", "a/b", "a\\b", "a?b", "a#b", "..", ".", " ", "a b",
+                "a\rb", "a\nb", "a\r\nb", "a\0b", null};
+        for (String bad : badIds) {
+            int before = reportsHits.get() + albumsHits.get();
+            KidsnoteApiException e = assertThrows(KidsnoteApiException.class,
+                    () -> client.fetchReportImages("sess-SECRET-A", bad),
+                    "childId " + bad + " must be rejected");
+            assertEquals("Kidsnote child id is invalid", e.getMessage(), "static message, no echo of the value");
+            assertEquals(before, reportsHits.get() + albumsHits.get(), "no request may be sent for an invalid child id");
+        }
+    }
+
+    // ---------- CDN download (unchanged security posture) ----------
 
     @Test
     void cdnDownloadNeverSendsCookieHeaderAndPublishesAtomically() throws IOException {
@@ -295,52 +839,7 @@ class HttpKidsnoteApiClientTest {
         assertFalse(Files.exists(tempDir.resolve("big.jpg.part")), ".part must be deleted on abort");
     }
 
-    @Test
-    void loginParsesSessionAndNeverLeaksCredentialsOrSessionId() {
-        stubLoginStatus = 200;
-        stubLoginContentType = "application/json";
-        stubLoginBody = "{\"session_id\":\"sess-SECRET-1\",\"child_id\":\"child-9\"}";
-
-        KidsnoteSession session = client.login("user@example.com", "pw-SECRET-2");
-        assertEquals("sess-SECRET-1", session.sessionId());
-        assertEquals("child-9", session.childId());
-        assertTrue(lastLoginBody.get().contains("user%40example.com"), "credentials must be sent once, form-encoded");
-        assertFalse(session.toString().contains("sess-SECRET-1"), "toString must mask the session id");
-        assertFalse(session.toString().contains("child-9"), "toString must mask the child id");
-
-        // failure path: 401 must not leak username/password/session
-        stubLoginStatus = 401;
-        SessionExpiredException e = assertThrows(SessionExpiredException.class,
-                () -> client.login("user@example.com", "pw-SECRET-2"));
-        assertFalse(e.getMessage().contains("user@example.com"));
-        assertFalse(e.getMessage().contains("pw-SECRET-2"));
-        assertFalse(e.getMessage().contains("sess-SECRET-1"));
-
-        // 5xx is a protocol error, not a session expiry (M-11)
-        stubLoginStatus = 503;
-        KidsnoteApiException serverError = assertThrows(KidsnoteApiException.class,
-                () -> client.login("user@example.com", "pw-SECRET-2"));
-        assertFalse(serverError.getMessage().contains("pw-SECRET-2"));
-
-        // null/blank credentials rejected without echoing input (M-11)
-        assertThrows(IllegalArgumentException.class, () -> client.login(null, "x"));
-        assertThrows(IllegalArgumentException.class, () -> client.login("u", " "));
-        assertThrows(IllegalArgumentException.class, () -> client.login("u", null));
-    }
-
-    @Test
-    void loginParsesSessionIdFromSetCookieHeaderOnly() {
-        // C-1: the sessionid arrives via Set-Cookie; it is parsed from the
-        // response headers and NOT stored in any cookie jar.
-        stubLoginStatus = 200;
-        stubLoginContentType = "application/json";
-        stubLoginBody = "{\"child_id\":\"child-7\"}";
-        stubLoginSetCookieHeader = "sessionid=USER_A_SECRET; Path=/; HttpOnly";
-
-        KidsnoteSession session = client.login("userA", "pwA");
-        assertEquals("USER_A_SECRET", session.sessionId());
-        assertEquals("child-7", session.childId());
-    }
+    // ---------- statelessness / cross-user cookie isolation (C-1 / P0-1) ----------
 
     @Test
     void p0_1_statelessClientNeverLeaksOneUsersSessionCookieIntoAnotherRequest() {
@@ -350,20 +849,22 @@ class HttpKidsnoteApiClientTest {
         HttpKidsnoteApiClient realClient = newClient(realApiClient, realCdnClient);
 
         // User A logs in; the stub sets sessionid=USER_A_SECRET via Set-Cookie.
-        stubLoginStatus = 200;
-        stubLoginBody = "{\"child_id\":\"child-A\"}";
-        stubLoginSetCookieHeader = "sessionid=USER_A_SECRET; Path=/";
+        stubLoginSetCookieHeaders = List.of("sessionid=USER_A_SECRET; Path=/");
+        stubMeInfoBody = "{\"children\":[{\"id\":\"child-A\"}]}";
         KidsnoteSession sessionA = realClient.login("userA", "pwA");
         assertEquals("USER_A_SECRET", sessionA.sessionId());
+        assertEquals("child-A", sessionA.childId());
 
-        // User B fetches reports with its own explicit session cookie.
-        stubReportsBody = "{\"reports\":[]}";
+        // User B fetches feeds with its own explicit session cookie.
         realClient.fetchReportImages("USER_B", "child-B");
 
-        String cookieHeader = lastReportsCookieHeader.get();
-        assertEquals("sessionid=USER_B", cookieHeader,
-                "only the per-request explicit Cookie header may be sent — no cookie jar may add USER_A");
-        assertFalse(cookieHeader.contains("USER_A_SECRET"),
+        assertEquals("sessionid=USER_B", lastReportsCookie.get(),
+                "only the per-request explicit Cookie header may be sent");
+        assertEquals("sessionid=USER_B", lastAlbumsCookie.get());
+        assertFalse(lastReportsCookie.get().contains("USER_A_SECRET"),
                 "user A's sessionid must never leak into user B's request (stateless client, C-1)");
+        assertFalse(lastAlbumsCookie.get().contains("USER_A_SECRET"));
+        // the login request itself never carried a Cookie header either
+        assertNull(lastLoginRequestCookie.get());
     }
 }

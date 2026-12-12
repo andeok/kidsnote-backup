@@ -62,6 +62,13 @@ public class BackupProperties {
     /** Maximum accepted size of one downloaded image (bytes, default 50MB). */
     private long maxDownloadBytes = 50L * 1024L * 1024L;
 
+    /**
+     * Safety cap for DRF-style {@code next} pagination: maximum number of
+     * pages fetched per feed (reports / albums) in one collection run
+     * (default 3, {@code kidsnote-max-pages-per-feed}).
+     */
+    private int kidsnoteMaxPagesPerFeed = 3;
+
     public Path getStagingDir() {
         return stagingDir;
     }
@@ -164,6 +171,14 @@ public class BackupProperties {
 
     public void setMaxDownloadBytes(long maxDownloadBytes) {
         this.maxDownloadBytes = maxDownloadBytes;
+    }
+
+    public int getKidsnoteMaxPagesPerFeed() {
+        return kidsnoteMaxPagesPerFeed;
+    }
+
+    public void setKidsnoteMaxPagesPerFeed(int kidsnoteMaxPagesPerFeed) {
+        this.kidsnoteMaxPagesPerFeed = kidsnoteMaxPagesPerFeed;
     }
 
     @Override

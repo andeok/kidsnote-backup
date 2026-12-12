@@ -84,3 +84,7 @@ app:
     allow-local-urls: ${APP_ALLOW_LOCAL_URLS:false}
     # Maximum accepted size of one downloaded image (bytes).
     max-download-bytes: ${APP_MAX_DOWNLOAD_BYTES:52428800}
+    # Safety cap for kidsnote feed pagination: max pages fetched per feed
+    # (reports/albums) in one collection run. `next` URLs pointing to another
+    # origin are always rejected before any request is sent.
+    kidsnote-max-pages-per-feed: 3
