@@ -101,6 +101,18 @@ public class DeliveryTargetRepository {
     }
 
     /**
+     * Replaces ONLY the encrypted config (status untouched) — used by channel
+     * handlers to persist a rotated refresh token best-effort.
+     *
+     * @return number of affected rows (1 on success, 0 when the target does not exist)
+     */
+    public int updateEncryptedConfig(long targetId, String encryptedConfigJson) {
+        return jdbcTemplate.update(
+                "UPDATE delivery_targets SET encrypted_config_json = ? WHERE target_id = ?",
+                encryptedConfigJson, targetId);
+    }
+
+    /**
      * Stores a fresh encrypted config and activates the target in one
      * statement (used after a successful channel re-authentication).
      *

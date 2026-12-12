@@ -19,6 +19,8 @@ const MYBOX_TARGET: TargetResponse = {
   createdAt: '2026-12-01T00:00:00Z',
   outboxSubDir: null,
   hasPat: true,
+  folderPath: null,
+  hasCredentials: false,
 };
 
 const SFTP_TARGET: TargetResponse = {
@@ -29,6 +31,20 @@ const SFTP_TARGET: TargetResponse = {
   createdAt: '2026-12-01T00:00:00Z',
   outboxSubDir: 'pixel1',
   hasPat: false,
+  folderPath: null,
+  hasCredentials: false,
+};
+
+const ONEDRIVE_TARGET: TargetResponse = {
+  targetId: 3,
+  label: '우리 OneDrive',
+  channelType: 'ONEDRIVE',
+  status: 'ACTIVE',
+  createdAt: '2026-12-01T00:00:00Z',
+  outboxSubDir: null,
+  hasPat: false,
+  folderPath: 'Kidsnote',
+  hasCredentials: true,
 };
 
 const SOURCE: SourceResponse = {
@@ -152,6 +168,10 @@ describe('TargetsPage', () => {
         sftpSubDir: 'pixel1',
         naverPat: null,
         naverRootFolderId: null,
+        oneDriveClientId: null,
+        oneDriveClientSecret: null,
+        oneDriveRefreshToken: null,
+        oneDriveFolderPath: null,
       });
     });
   });
@@ -180,6 +200,10 @@ describe('TargetsPage', () => {
         sftpSubDir: null,
         naverPat: 'pat-secret-123',
         naverRootFolderId: 'root-1',
+        oneDriveClientId: null,
+        oneDriveClientSecret: null,
+        oneDriveRefreshToken: null,
+        oneDriveFolderPath: null,
       });
     });
     // PAT wiped from state right after submit
@@ -208,5 +232,105 @@ describe('TargetsPage', () => {
       expect(body.channelType).toBe('NAVER_MYBOX');
       expect(body.naverPat).toBe('new-pat');
     });
+  });
+
+  it('renders the OneDrive channel card, list summary and keeps only 2 planned channels', async () => {
+    stubAll({ targets: [MYBOX_TARGET, SFTP_TARGET, ONEDRIVE_TARGET] });
+    renderWithProviders(<TargetsPage />);
+    // OneDrive is a supported (selectable) channel card now
+    expect(await screen.findByRole('radio', { name: /OneDrive/ })).toBeInTheDocument();
+    // planned Phase-2 channels stay disabled "준비 중" (GOOGLE_DRIVE + TELEGRAM only)
+    expect(screen.getAllByText('준비 중')).toHaveLength(2);
+    // list summary: folder path + credentials registered, never the secret values
+    expect(screen.getAllByText('우리 OneDrive').length).toBeGreaterThanOrEqual(1);
+    expect(
+      screen.getByText(/폴더 경로: Kidsnote · 자격 증명 등록됨/),
+    ).toBeInTheDocument();
+  });
+
+  it('submits the ONEDRIVE form with clientId/refreshToken/clientSecret/folderPath and wipes the secrets on success', async () => {
+    setXsrfCookie('tok');
+    const fetchMock = stubAll({
+      targets: [ONEDRIVE_TARGET],
+      onPostTarget: (body) => {
+        const b = body as { channelType: string };
+        return { status: 201, body: { ...ONEDRIVE_TARGET, targetId: 9, label: b.channelType } };
+      },
+    });
+    renderWithProviders(<TargetsPage />);
+    await screen.findByText('내 채널 목록');
+    fireEvent.click(screen.getByRole('radio', { name: /OneDrive/ }));
+
+    const folderInput = screen.getByLabelText('폴더 경로') as HTMLInputElement;
+    expect(folderInput.value).toBe('Kidsnote'); // default folder path
+    const clientIdInput = screen.getByLabelText('Client ID') as HTMLInputElement;
+    const refreshInput = screen.getByLabelText('Refresh Token') as HTMLInputElement;
+    const secretInput = screen.getByLabelText('Client Secret (선택)') as HTMLInputElement;
+    // secrets are password inputs with autocomplete off
+    expect(refreshInput).toHaveAttribute('type', 'password');
+    expect(refreshInput).toHaveAttribute('autocomplete', 'off');
+    expect(secretInput).toHaveAttribute('type', 'password');
+    expect(secretInput).toHaveAttribute('autocomplete', 'off');
+
+    fireEvent.change(screen.getByLabelText('채널 이름'), { target: { value: '새 OneDrive' } });
+    fireEvent.change(folderInput, { target: { value: 'My Backup' } });
+    fireEvent.change(clientIdInput, { target: { value: 'od-client-id-1' } });
+    fireEvent.change(refreshInput, { target: { value: 'od-refresh-secret-1' } });
+    fireEvent.change(secretInput, { target: { value: 'od-client-secret-1' } });
+    fireEvent.click(screen.getByRole('button', { name: '채널 추가' }));
+
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(
+        ([url, init]) => url === '/api/targets' && (init as RequestInit).method === 'POST',
+      );
+      expect(call).toBeDefined();
+      expect(JSON.parse((call![1] as RequestInit).body as string)).toEqual({
+        label: '새 OneDrive',
+        channelType: 'ONEDRIVE',
+        sftpSubDir: null,
+        naverPat: null,
+        naverRootFolderId: null,
+        oneDriveClientId: 'od-client-id-1',
+        oneDriveClientSecret: 'od-client-secret-1',
+        oneDriveRefreshToken: 'od-refresh-secret-1',
+        oneDriveFolderPath: 'My Backup',
+      });
+    });
+    // secrets wiped immediately after submit: on success the form resets (the
+    // ONEDRIVE fields unmount), so no element may still display a secret value
+    await waitFor(() => {
+      expect(screen.queryByDisplayValue('od-refresh-secret-1')).toBeNull();
+      expect(screen.queryByDisplayValue('od-client-secret-1')).toBeNull();
+    });
+  });
+
+  it('wipes refreshToken/clientSecret immediately even when the ONEDRIVE submit fails', async () => {
+    setXsrfCookie('tok');
+    stubAll({
+      targets: [ONEDRIVE_TARGET],
+      onPostTarget: () => errorReply('ONEDRIVE_REFRESH_TOKEN_REQUIRED', 400),
+    });
+    renderWithProviders(<TargetsPage />);
+    await screen.findByText('내 채널 목록');
+    fireEvent.click(screen.getByRole('radio', { name: /OneDrive/ }));
+
+    const refreshInput = screen.getByLabelText('Refresh Token') as HTMLInputElement;
+    const secretInput = screen.getByLabelText('Client Secret (선택)') as HTMLInputElement;
+    fireEvent.change(screen.getByLabelText('채널 이름'), { target: { value: '실패 OneDrive' } });
+    fireEvent.change(screen.getByLabelText('Client ID'), { target: { value: 'od-client-id-1' } });
+    fireEvent.change(refreshInput, { target: { value: 'od-refresh-secret-9' } });
+    fireEvent.change(secretInput, { target: { value: 'od-client-secret-9' } });
+    fireEvent.click(screen.getByRole('button', { name: '채널 추가' }));
+
+    // the 400 error banner appears...
+    expect(await screen.findByText(/OneDrive Refresh Token을 입력해 주세요/)).toBeInTheDocument();
+    // ...and the sensitive inputs are wiped in the finally block regardless of failure
+    await waitFor(() => {
+      expect(refreshInput.value).toBe('');
+      expect(secretInput.value).toBe('');
+    });
+    // non-secret fields survive so the user can fix the form
+    expect((screen.getByLabelText('Client ID') as HTMLInputElement).value).toBe('od-client-id-1');
+    expect((screen.getByLabelText('채널 이름') as HTMLInputElement).value).toBe('실패 OneDrive');
   });
 });

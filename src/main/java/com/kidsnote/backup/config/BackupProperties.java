@@ -29,6 +29,15 @@ public class BackupProperties {
     /** Naver MYBOX API base URL. */
     private String naverMyboxBaseUrl = "https://mybox.naver.com";
 
+    /**
+     * Microsoft identity platform OAuth 2.0 token endpoint used to refresh
+     * OneDrive access tokens (channel 3-B).
+     */
+    private String onedriveOauthTokenUrl = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+
+    /** Microsoft Graph API v1.0 base URL (channel 3-B). */
+    private String onedriveGraphBaseUrl = "https://graph.microsoft.com/v1.0";
+
     /** Random pause between two collection sources, lower bound (ms). */
     private long sourceDelayMinMs = 15_000L;
 
@@ -99,6 +108,22 @@ public class BackupProperties {
 
     public void setNaverMyboxBaseUrl(String naverMyboxBaseUrl) {
         this.naverMyboxBaseUrl = naverMyboxBaseUrl;
+    }
+
+    public String getOnedriveOauthTokenUrl() {
+        return onedriveOauthTokenUrl;
+    }
+
+    public void setOnedriveOauthTokenUrl(String onedriveOauthTokenUrl) {
+        this.onedriveOauthTokenUrl = onedriveOauthTokenUrl;
+    }
+
+    public String getOnedriveGraphBaseUrl() {
+        return onedriveGraphBaseUrl;
+    }
+
+    public void setOnedriveGraphBaseUrl(String onedriveGraphBaseUrl) {
+        this.onedriveGraphBaseUrl = onedriveGraphBaseUrl;
     }
 
     public long getSourceDelayMinMs() {
@@ -185,6 +210,7 @@ public class BackupProperties {
     public String toString() {
         return "BackupProperties[stagingDir=" + stagingDir + ", outboxBaseDir=" + outboxBaseDir
                 + ", kidsnoteBaseUrl=" + kidsnoteBaseUrl + ", naverMyboxBaseUrl=" + naverMyboxBaseUrl
+                + ", onedriveOauthTokenUrl=" + onedriveOauthTokenUrl + ", onedriveGraphBaseUrl=" + onedriveGraphBaseUrl
                 + ", sourceDelayMs=[" + sourceDelayMinMs + "," + sourceDelayMaxMs + "]"
                 + ", imageDelayMs=[" + imageDelayMinMs + "," + imageDelayMaxMs + "]"
                 + ", stagingRetentionDays=" + stagingRetentionDays + ", maxRetryCount=" + maxRetryCount

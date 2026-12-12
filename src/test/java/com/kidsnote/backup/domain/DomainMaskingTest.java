@@ -32,7 +32,8 @@ class DomainMaskingTest {
     void enumValuesMatchSchemaCheckConstraintsExactly() {
         assertEquals(List.of("ADMIN", "USER"), names(UserRole.values()));
         assertEquals(List.of("ACTIVE", "EXPIRED", "PAUSED"), names(SourceStatus.values()));
-        assertEquals(List.of("SFTP_OUTBOX", "NAVER_MYBOX", "GOOGLE_DRIVE", "TELEGRAM"), names(ChannelType.values()));
+        assertEquals(List.of("SFTP_OUTBOX", "NAVER_MYBOX", "ONEDRIVE", "GOOGLE_DRIVE", "TELEGRAM"),
+                names(ChannelType.values()));
         assertEquals(List.of("ACTIVE", "AUTH_FAILED", "QUOTA_FULL", "PAUSED"), names(TargetStatus.values()));
         assertEquals(List.of("PENDING", "SUCCESS", "FAILED", "EXPIRED"), names(DeliveryJobStatus.values()));
     }

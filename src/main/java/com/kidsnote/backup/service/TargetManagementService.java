@@ -7,9 +7,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import com.kidsnote.backup.channel.OneDriveHandler;
 import com.kidsnote.backup.config.BackupProperties;
 import com.kidsnote.backup.domain.ChannelType;
 import com.kidsnote.backup.domain.DeliveryTarget;
@@ -41,6 +43,9 @@ import tools.jackson.databind.ObjectMapper;
 @Service
 public class TargetManagementService {
 
+    /** Default OneDrive remote folder (channel 3-B). */
+    private static final String DEFAULT_ONEDRIVE_FOLDER_PATH = "Kidsnote";
+
     private final DeliveryTargetRepository targetRepository;
     private final SubscriptionRepository subscriptionRepository;
     private final DeliveryJobRepository jobRepository;
@@ -48,6 +53,14 @@ public class TargetManagementService {
     private final BackupProperties backupProperties;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactionTemplate;
+
+    /**
+     * Optional (H-1): when present, updating/deleting a target evicts its cached
+     * OneDrive access token so edited credentials take effect immediately.
+     * Setter injection keeps the existing constructor (used by unit tests)
+     * compatible.
+     */
+    private OneDriveHandler oneDriveHandler;
 
     public TargetManagementService(
             DeliveryTargetRepository targetRepository,
@@ -66,6 +79,18 @@ public class TargetManagementService {
         this.transactionTemplate = transactionTemplate;
     }
 
+    @Autowired(required = false)
+    public void setOneDriveHandler(OneDriveHandler oneDriveHandler) {
+        this.oneDriveHandler = oneDriveHandler;
+    }
+
+    /** H-1: evict the cached OneDrive token of a target (no-op when absent / not ONEDRIVE). */
+    private void evictOneDriveTokenCache(long targetId) {
+        if (oneDriveHandler != null) {
+            oneDriveHandler.evictToken(targetId);
+        }
+    }
+
     public List<DeliveryTarget> listTargets(long ownerUserId) {
         return targetRepository.findByOwnerUserId(ownerUserId);
     }
@@ -74,31 +99,47 @@ public class TargetManagementService {
      * Non-sensitive config summary for the list API (L-4): for SFTP_OUTBOX the
      * configured sub directory ({@code outboxDir}, falling back to
      * {@code subDir}); for NAVER_MYBOX only whether a non-blank {@code pat}
-     * key exists — the PAT value itself is never exposed.
+     * key exists — the PAT value itself is never exposed; for ONEDRIVE the
+     * configured {@code folderPath} plus whether credentials exist
+     * ({@code hasCredentials}) — the client id / client secret / refresh token
+     * values are NEVER exposed.
      */
     public TargetSummary summarize(DeliveryTarget target) {
         JsonNode config = readConfig(target);
         if (config == null) {
-            return new TargetSummary(null, false);
+            return new TargetSummary(null, null, false, false);
         }
         if (target.channelType() == ChannelType.SFTP_OUTBOX) {
             String subDir = textOrNull(config, "outboxDir");
             if (subDir == null) {
                 subDir = textOrNull(config, "subDir");
             }
-            return new TargetSummary(subDir, false);
+            return new TargetSummary(subDir, null, false, false);
         }
         if (target.channelType() == ChannelType.NAVER_MYBOX) {
             String pat = textOrNull(config, "pat");
-            return new TargetSummary(null, pat != null && !pat.isBlank());
+            return new TargetSummary(null, null, pat != null && !pat.isBlank(), false);
         }
-        return new TargetSummary(null, false);
+        if (target.channelType() == ChannelType.ONEDRIVE) {
+            String folderPath = textOrNull(config, "folderPath");
+            if (folderPath == null || folderPath.isBlank()) {
+                folderPath = DEFAULT_ONEDRIVE_FOLDER_PATH;
+            }
+            String clientId = textOrNull(config, "clientId");
+            String refreshToken = textOrNull(config, "refreshToken");
+            boolean hasCredentials = clientId != null && !clientId.isBlank()
+                    && refreshToken != null && !refreshToken.isBlank();
+            return new TargetSummary(null, folderPath, false, hasCredentials);
+        }
+        return new TargetSummary(null, null, false, false);
     }
 
     public DeliveryTarget createTarget(long ownerUserId, String label, String channelType, String sftpSubDir,
-            String naverPat, String naverRootFolderId) {
+            String naverPat, String naverRootFolderId, String oneDriveClientId, String oneDriveClientSecret,
+            String oneDriveRefreshToken, String oneDriveFolderPath) {
         ChannelType type = parseSupportedChannelType(channelType);
-        String configJson = buildConfigJson(type, sftpSubDir, naverPat, naverRootFolderId);
+        String configJson = buildConfigJson(type, sftpSubDir, naverPat, naverRootFolderId,
+                oneDriveClientId, oneDriveClientSecret, oneDriveRefreshToken, oneDriveFolderPath);
         String encryptedConfig = CryptoContexts.encrypt(cryptoService, configJson);
         return targetRepository.insert(new DeliveryTarget(
                 0, ownerUserId, label, type, encryptedConfig, TargetStatus.ACTIVE, null));
@@ -110,17 +151,21 @@ public class TargetManagementService {
      * token/path refresh).
      */
     public DeliveryTarget updateTarget(long ownerUserId, long targetId, String label, String channelType,
-            String sftpSubDir, String naverPat, String naverRootFolderId) {
+            String sftpSubDir, String naverPat, String naverRootFolderId, String oneDriveClientId,
+            String oneDriveClientSecret, String oneDriveRefreshToken, String oneDriveFolderPath) {
         DeliveryTarget existing = requireOwnedTarget(targetId, ownerUserId);
         ChannelType type = parseSupportedChannelType(channelType);
         if (type != existing.channelType()) {
             throw ApiException.badRequest("CHANNEL_TYPE_MISMATCH",
                     "The channel type cannot be changed for an existing target");
         }
-        String configJson = buildConfigJson(type, sftpSubDir, naverPat, naverRootFolderId);
+        String configJson = buildConfigJson(type, sftpSubDir, naverPat, naverRootFolderId,
+                oneDriveClientId, oneDriveClientSecret, oneDriveRefreshToken, oneDriveFolderPath);
         String encryptedConfig = CryptoContexts.encrypt(cryptoService, configJson);
         // L-1: config + label + reactivation in ONE atomic UPDATE.
         targetRepository.updateConfigLabelAndActivate(targetId, encryptedConfig, label);
+        // H-1: the credentials changed — drop any cached OneDrive access token.
+        evictOneDriveTokenCache(targetId);
         return targetRepository.findById(targetId)
                 .orElseThrow(() -> ApiException.notFound("TARGET_NOT_FOUND", "The target does not exist"));
     }
@@ -136,6 +181,8 @@ public class TargetManagementService {
                 throw ApiException.notFound("TARGET_NOT_FOUND", "The target does not exist");
             }
         });
+        // H-1: the target is gone — drop any cached OneDrive access token.
+        evictOneDriveTokenCache(targetId);
     }
 
     private DeliveryTarget requireOwnedTarget(long targetId, long ownerUserId) {
@@ -154,7 +201,7 @@ public class TargetManagementService {
         } catch (IllegalArgumentException e) {
             throw ApiException.badRequest("UNSUPPORTED_CHANNEL", "The channel type is not supported");
         }
-        if (type != ChannelType.SFTP_OUTBOX && type != ChannelType.NAVER_MYBOX) {
+        if (type != ChannelType.SFTP_OUTBOX && type != ChannelType.NAVER_MYBOX && type != ChannelType.ONEDRIVE) {
             throw ApiException.badRequest("UNSUPPORTED_CHANNEL", "The channel type is not supported");
         }
         return type;
@@ -163,12 +210,37 @@ public class TargetManagementService {
     /**
      * Builds and validates the plaintext channel config JSON. For
      * {@code SFTP_OUTBOX} the {@code sftpSubDir} is normalized and confined
-     * under the outbox base dir (path traversal -> 400).
+     * under the outbox base dir (path traversal -> 400); for {@code ONEDRIVE}
+     * the {@code oneDriveFolderPath} is a relative remote path
+     * ({@code ..} / control chars / absolute paths -> 400).
      */
-    private String buildConfigJson(ChannelType type, String sftpSubDir, String naverPat, String naverRootFolderId) {
+    private String buildConfigJson(ChannelType type, String sftpSubDir, String naverPat, String naverRootFolderId,
+            String oneDriveClientId, String oneDriveClientSecret, String oneDriveRefreshToken,
+            String oneDriveFolderPath) {
         Map<String, String> config = new LinkedHashMap<>();
         if (type == ChannelType.SFTP_OUTBOX) {
             config.put("outboxDir", validateOutboxSubDir(sftpSubDir));
+        } else if (type == ChannelType.ONEDRIVE) {
+            if (oneDriveClientId == null || oneDriveClientId.isBlank()) {
+                throw ApiException.badRequest("ONEDRIVE_CLIENT_ID_REQUIRED", "An OneDrive client id is required");
+            }
+            if (oneDriveRefreshToken == null || oneDriveRefreshToken.isBlank()) {
+                throw ApiException.badRequest("ONEDRIVE_REFRESH_TOKEN_REQUIRED",
+                        "An OneDrive refresh token is required");
+            }
+            // M-5: control characters would enable header injection / runtime errors.
+            requireNoControlChars(oneDriveClientId, "oneDriveClientId");
+            requireNoControlChars(oneDriveRefreshToken, "oneDriveRefreshToken");
+            if (oneDriveClientSecret != null && !oneDriveClientSecret.isBlank()) {
+                requireNoControlChars(oneDriveClientSecret, "oneDriveClientSecret");
+                config.put("clientSecret", oneDriveClientSecret);
+            }
+            String folderPath = oneDriveFolderPath == null || oneDriveFolderPath.isBlank()
+                    ? DEFAULT_ONEDRIVE_FOLDER_PATH
+                    : oneDriveFolderPath.trim();
+            config.put("clientId", oneDriveClientId.trim());
+            config.put("refreshToken", oneDriveRefreshToken);
+            config.put("folderPath", validateOneDriveFolderPath(folderPath));
         } else {
             if (naverPat == null || naverPat.isBlank()) {
                 throw ApiException.badRequest("PAT_REQUIRED", "A Naver MYBOX personal access token is required");
@@ -185,9 +257,34 @@ public class TargetManagementService {
         try {
             return objectMapper.writeValueAsString(config);
         } catch (Exception e) {
-            // Internal serialization failure; never echo the config content (it holds the PAT).
+            // Internal serialization failure; never echo the config content (it holds secrets).
             throw new IllegalStateException("Could not serialize the target channel config");
         }
+    }
+
+    /**
+     * Validates the OneDrive remote folder path: it must be a relative path
+     * whose segments are non-blank and free of {@code .}/{@code ..}, backslashes
+     * and ISO control characters (path traversal / header injection -> 400).
+     */
+    private static String validateOneDriveFolderPath(String folderPath) {
+        if (folderPath.startsWith("/") || folderPath.startsWith("\\")) {
+            throw ApiException.badRequest("INVALID_ONEDRIVE_FOLDER_PATH",
+                    "The OneDrive folder path must be relative");
+        }
+        for (String segment : folderPath.split("/", -1)) {
+            if (segment.isEmpty() || segment.equals(".") || segment.equals("..")) {
+                throw ApiException.badRequest("INVALID_ONEDRIVE_FOLDER_PATH", "The OneDrive folder path is invalid");
+            }
+            for (int i = 0; i < segment.length(); i++) {
+                char c = segment.charAt(i);
+                if (c == '\\' || Character.isISOControl(c)) {
+                    throw ApiException.badRequest("INVALID_ONEDRIVE_FOLDER_PATH",
+                            "The OneDrive folder path is invalid");
+                }
+            }
+        }
+        return folderPath;
     }
 
     /**
@@ -267,7 +364,12 @@ public class TargetManagementService {
         return child == null || child.isNull() ? null : child.asText();
     }
 
-    /** Non-sensitive per-target config summary used by the list API. */
-    public record TargetSummary(String outboxSubDir, boolean hasPat) {
+    /**
+     * Non-sensitive per-target config summary used by the list API. Only one
+     * of {@code outboxSubDir} / {@code hasPat} / {@code folderPath} +
+     * {@code hasCredentials} is populated per channel; secret VALUES are never
+     * part of it.
+     */
+    public record TargetSummary(String outboxSubDir, String folderPath, boolean hasPat, boolean hasCredentials) {
     }
 }

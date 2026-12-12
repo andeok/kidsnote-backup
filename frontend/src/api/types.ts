@@ -74,7 +74,7 @@ export interface SourceStatusRequest {
   status: 'ACTIVE' | 'PAUSED';
 }
 
-export type ChannelType = 'SFTP_OUTBOX' | 'NAVER_MYBOX' | 'GOOGLE_DRIVE' | 'TELEGRAM';
+export type ChannelType = 'SFTP_OUTBOX' | 'NAVER_MYBOX' | 'ONEDRIVE' | 'GOOGLE_DRIVE' | 'TELEGRAM';
 
 export type TargetStatus = 'ACTIVE' | 'AUTH_FAILED' | 'QUOTA_FULL' | 'PAUSED';
 
@@ -84,6 +84,10 @@ export interface TargetRequest {
   sftpSubDir?: string | null;
   naverPat?: string | null;
   naverRootFolderId?: string | null;
+  oneDriveClientId?: string | null;
+  oneDriveClientSecret?: string | null;
+  oneDriveRefreshToken?: string | null;
+  oneDriveFolderPath?: string | null;
 }
 
 export interface TargetResponse {
@@ -94,6 +98,10 @@ export interface TargetResponse {
   createdAt: string | null;
   outboxSubDir: string | null;
   hasPat: boolean;
+  /** Non-sensitive ONEDRIVE summary: configured remote folder path (never the credentials). */
+  folderPath: string | null;
+  /** ONEDRIVE summary: whether client id + refresh token are stored (values are never exposed). */
+  hasCredentials: boolean;
 }
 
 export interface SubscriptionResponse {

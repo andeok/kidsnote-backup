@@ -28,6 +28,7 @@ import {
 const SUPPORTED_CHANNELS: { type: ChannelType; description: string }[] = [
   { type: 'NAVER_MYBOX', description: '네이버 MYBOX에 월별 폴더로 업로드' },
   { type: 'SFTP_OUTBOX', description: '픽셀 1 Outbox 폴더로 파일 복사' },
+  { type: 'ONEDRIVE', description: 'OneDrive에 월별 폴더로 업로드' },
 ];
 
 const PLANNED_CHANNELS: { type: ChannelType; description: string }[] = [
@@ -43,6 +44,10 @@ interface TargetFormState {
   sftpSubDir: string;
   naverPat: string;
   naverRootFolderId: string;
+  oneDriveClientId: string;
+  oneDriveClientSecret: string;
+  oneDriveRefreshToken: string;
+  oneDriveFolderPath: string;
 }
 
 const EMPTY_FORM: TargetFormState = {
@@ -51,6 +56,10 @@ const EMPTY_FORM: TargetFormState = {
   sftpSubDir: '',
   naverPat: '',
   naverRootFolderId: '',
+  oneDriveClientId: '',
+  oneDriveClientSecret: '',
+  oneDriveRefreshToken: '',
+  oneDriveFolderPath: 'Kidsnote',
 };
 
 export function TargetsPage() {
@@ -93,7 +102,7 @@ export function TargetsPage() {
 
   const resetForm = () => {
     setEditingId(null);
-    setForm({ ...EMPTY_FORM, naverPat: '' });
+    setForm({ ...EMPTY_FORM, naverPat: '', oneDriveRefreshToken: '', oneDriveClientSecret: '' });
   };
 
   const onEdit = (target: TargetResponse) => {
@@ -106,6 +115,12 @@ export function TargetsPage() {
       // must be entered on edit — the field starts empty and stays empty.
       naverPat: '',
       naverRootFolderId: '',
+      // SECURITY: same for OneDrive — only the non-sensitive folderPath summary
+      // is exposed; clientId is re-entered and the secrets start empty.
+      oneDriveClientId: '',
+      oneDriveClientSecret: '',
+      oneDriveRefreshToken: '',
+      oneDriveFolderPath: target.folderPath ?? 'Kidsnote',
     });
     setError('');
     setNotice('');
@@ -123,6 +138,10 @@ export function TargetsPage() {
       sftpSubDir: form.channelType === 'SFTP_OUTBOX' ? form.sftpSubDir.trim() : null,
       naverPat: form.channelType === 'NAVER_MYBOX' ? form.naverPat : null,
       naverRootFolderId: form.channelType === 'NAVER_MYBOX' ? form.naverRootFolderId.trim() : null,
+      oneDriveClientId: form.channelType === 'ONEDRIVE' ? form.oneDriveClientId.trim() : null,
+      oneDriveClientSecret: form.channelType === 'ONEDRIVE' ? form.oneDriveClientSecret : null,
+      oneDriveRefreshToken: form.channelType === 'ONEDRIVE' ? form.oneDriveRefreshToken : null,
+      oneDriveFolderPath: form.channelType === 'ONEDRIVE' ? form.oneDriveFolderPath.trim() : null,
     };
     try {
       if (editingId === null) {
@@ -139,8 +158,9 @@ export function TargetsPage() {
     } catch (err) {
       setError(koreanMessageForError(err));
     } finally {
-      // Always wipe the PAT from state right after submit (success or failure).
-      setForm((prev) => ({ ...prev, naverPat: '' }));
+      // Always wipe the secrets from state right after submit (success or failure):
+      // Naver PAT + OneDrive Refresh Token / Client Secret.
+      setForm((prev) => ({ ...prev, naverPat: '', oneDriveRefreshToken: '', oneDriveClientSecret: '' }));
       setSubmitting(false);
     }
   };
@@ -320,6 +340,78 @@ export function TargetsPage() {
           </>
         )}
 
+        {form.channelType === 'ONEDRIVE' && (
+          <>
+            <Field
+              label="폴더 경로"
+              htmlFor="target-onedrive-folder"
+              hint="OneDrive 루트 아래의 백업 폴더입니다. 사진은 yyyy-MM 월별 하위 폴더로 업로드됩니다 (기본값: Kidsnote)"
+            >
+              <input
+                id="target-onedrive-folder"
+                className={inputClass}
+                type="text"
+                autoComplete="off"
+                placeholder="Kidsnote"
+                value={form.oneDriveFolderPath}
+                onChange={(e) => setForm((prev) => ({ ...prev, oneDriveFolderPath: e.target.value }))}
+                required
+              />
+            </Field>
+            <Field
+              label="Client ID"
+              htmlFor="target-onedrive-client-id"
+              hint="Microsoft Entra 앱 등록의 Application (client) ID입니다"
+            >
+              <input
+                id="target-onedrive-client-id"
+                className={inputClass}
+                type="text"
+                autoComplete="off"
+                placeholder="예: 12345678-1234-1234-1234-1234567890ab"
+                value={form.oneDriveClientId}
+                onChange={(e) => setForm((prev) => ({ ...prev, oneDriveClientId: e.target.value }))}
+                required
+              />
+            </Field>
+            <Field
+              label="Refresh Token"
+              htmlFor="target-onedrive-refresh-token"
+              hint={
+                editingId !== null
+                  ? '기존 Refresh Token은 표시되지 않습니다. 새 Refresh Token을 입력해 주세요.'
+                  : '서버에 암호화되어 저장되며, 이 입력값은 제출 즉시 지워집니다.'
+              }
+            >
+              <input
+                id="target-onedrive-refresh-token"
+                className={inputClass}
+                type="password"
+                autoComplete="off"
+                placeholder="새 Refresh Token 입력"
+                value={form.oneDriveRefreshToken}
+                onChange={(e) => setForm((prev) => ({ ...prev, oneDriveRefreshToken: e.target.value }))}
+                required
+              />
+            </Field>
+            <Field
+              label="Client Secret (선택)"
+              htmlFor="target-onedrive-client-secret"
+              hint="기밀 클라이언트인 경우에만 입력합니다. 제출 즉시 지워집니다."
+            >
+              <input
+                id="target-onedrive-client-secret"
+                className={inputClass}
+                type="password"
+                autoComplete="off"
+                placeholder="선택 입력"
+                value={form.oneDriveClientSecret}
+                onChange={(e) => setForm((prev) => ({ ...prev, oneDriveClientSecret: e.target.value }))}
+              />
+            </Field>
+          </>
+        )}
+
         <div className="flex gap-2">
           {editingId !== null && (
             <button type="button" className={buttonSecondary} onClick={resetForm}>
@@ -352,6 +444,9 @@ export function TargetsPage() {
                 {channelLabel(target.channelType)}
                 {target.outboxSubDir ? ` · Outbox 경로: ${target.outboxSubDir}` : ''}
                 {target.channelType === 'NAVER_MYBOX' ? ` · PAT ${target.hasPat ? '등록됨' : '미등록'}` : ''}
+                {target.channelType === 'ONEDRIVE'
+                  ? ` · 폴더 경로: ${target.folderPath ?? 'Kidsnote'} · 자격 증명 ${target.hasCredentials ? '등록됨' : '미등록'}`
+                  : ''}
               </p>
               {UNHEALTHY_STATUSES.includes(target.status) && (
                 <p role="alert" className="rounded-lg bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800">

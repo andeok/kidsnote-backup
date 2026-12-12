@@ -15,6 +15,8 @@ import com.kidsnote.backup.web.dto.TargetRequest;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+// OneDriveToken masking is covered in client.HttpOneDriveApiClientTest.
+
 /**
  * P1-8: every request/response DTO masks its secrets in {@link Object#toString()}
  * (AGENTS.md 1.1), and {@link AuthenticatedUser} erases its BCrypt hash via
@@ -32,8 +34,13 @@ class DtoMaskingTest {
                 .doesNotContain("kn-user-x", "kn-pass-y");
         assertThat(new SourceCredentialsRequest.Reauth("kn-user-z", "kn-pass-w").toString())
                 .doesNotContain("kn-user-z", "kn-pass-w");
-        assertThat(new TargetRequest("label", "NAVER_MYBOX", null, "pat-secret-4", "root-1").toString())
+        assertThat(new TargetRequest("label", "NAVER_MYBOX", null, "pat-secret-4", "root-1",
+                null, null, null, null).toString())
                 .doesNotContain("pat-secret-4");
+        assertThat(new TargetRequest("label", "ONEDRIVE", null, null, null,
+                "od-client-id-7", "od-secret-8", "od-refresh-9", "Kidsnote").toString())
+                .doesNotContain("od-secret-8", "od-refresh-9")
+                .contains("oneDriveFolderPath=Kidsnote");
         assertThat(new SubscriptionUpsertRequest(1L, 2L, true).toString())
                 .contains("sourceId=1");
         assertThat(new InviteCodeCreateRequest(72).toString()).contains("72");

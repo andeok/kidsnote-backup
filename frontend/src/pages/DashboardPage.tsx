@@ -11,6 +11,7 @@ import { ErrorBanner, Skeleton, Spinner, StatusBadge } from '../components/ui';
 const CHANNEL_LABELS: Record<string, string> = {
   NAVER_MYBOX: '네이버 MYBOX',
   SFTP_OUTBOX: 'SFTP / 픽셀 Outbox',
+  ONEDRIVE: 'OneDrive',
   GOOGLE_DRIVE: '구글 드라이브',
   TELEGRAM: '텔레그램 봇',
 };

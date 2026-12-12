@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS delivery_targets (
     target_id              INTEGER PRIMARY KEY AUTOINCREMENT,
     owner_user_id          INTEGER NOT NULL REFERENCES users (user_id),
     label                  TEXT,
-    channel_type           TEXT    NOT NULL CHECK (channel_type IN ('SFTP_OUTBOX', 'NAVER_MYBOX', 'GOOGLE_DRIVE', 'TELEGRAM')),
+    channel_type           TEXT    NOT NULL CHECK (channel_type IN ('SFTP_OUTBOX', 'NAVER_MYBOX', 'ONEDRIVE', 'GOOGLE_DRIVE', 'TELEGRAM')),
     encrypted_config_json  TEXT    NOT NULL,
     status                 TEXT    NOT NULL CHECK (status IN ('ACTIVE', 'AUTH_FAILED', 'QUOTA_FULL', 'PAUSED')),
     created_at             TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))

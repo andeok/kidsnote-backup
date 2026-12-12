@@ -23,9 +23,10 @@ import com.kidsnote.backup.web.dto.TargetResponse;
 
 /**
  * {@code /api/targets/**}: backup channel management. Responses expose only a
- * non-sensitive config summary ({@code outboxSubDir} / {@code hasPat}) — never
- * the PAT or {@code encryptedConfigJson} (AGENTS.md 1.1). All mutations are
- * ownership-checked (IDOR).
+ * non-sensitive config summary ({@code outboxSubDir} / {@code hasPat} /
+ * {@code folderPath} / {@code hasCredentials}) — never the PAT, never the
+ * OneDrive credentials, never {@code encryptedConfigJson} (AGENTS.md 1.1). All
+ * mutations are ownership-checked (IDOR).
  */
 @RestController
 @RequestMapping("/api/targets")
@@ -49,7 +50,8 @@ public class TargetController {
     public ResponseEntity<TargetResponse> create(@Valid @RequestBody TargetRequest request) {
         DeliveryTarget created = targetService.createTarget(SecurityUtils.currentUser().getUserId(),
                 request.label(), request.channelType(), request.sftpSubDir(), request.naverPat(),
-                request.naverRootFolderId());
+                request.naverRootFolderId(), request.oneDriveClientId(), request.oneDriveClientSecret(),
+                request.oneDriveRefreshToken(), request.oneDriveFolderPath());
         return ResponseEntity.status(HttpStatus.CREATED).body(toResponse(created));
     }
 
@@ -57,7 +59,8 @@ public class TargetController {
     public TargetResponse update(@PathVariable long targetId, @Valid @RequestBody TargetRequest request) {
         DeliveryTarget updated = targetService.updateTarget(SecurityUtils.currentUser().getUserId(), targetId,
                 request.label(), request.channelType(), request.sftpSubDir(), request.naverPat(),
-                request.naverRootFolderId());
+                request.naverRootFolderId(), request.oneDriveClientId(), request.oneDriveClientSecret(),
+                request.oneDriveRefreshToken(), request.oneDriveFolderPath());
         return toResponse(updated);
     }
 
@@ -69,6 +72,7 @@ public class TargetController {
 
     private TargetResponse toResponse(DeliveryTarget target) {
         TargetManagementService.TargetSummary summary = targetService.summarize(target);
-        return TargetResponse.of(target, summary.outboxSubDir(), summary.hasPat());
+        return TargetResponse.of(target, summary.outboxSubDir(), summary.hasPat(),
+                summary.folderPath(), summary.hasCredentials());
     }
 }

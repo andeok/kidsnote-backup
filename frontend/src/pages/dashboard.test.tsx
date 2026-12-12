@@ -27,6 +27,8 @@ const MYBOX_TARGET: TargetResponse = {
   createdAt: '2026-12-01T00:00:00Z',
   outboxSubDir: null,
   hasPat: true,
+  folderPath: null,
+  hasCredentials: false,
 };
 
 function stubDashboard(dash: DashboardResponse, targets: TargetResponse[]) {
