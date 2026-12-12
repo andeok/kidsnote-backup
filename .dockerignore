@@ -1,0 +1,24 @@
+# Never ship VCS metadata or build output into the image build context.
+.git
+target/
+
+# Runtime artifacts that must live on the host, not inside the image
+# (SQLite DB, staging area, SFTP outbox).
+data/
+staging/
+outbox/
+
+# Secret-bearing files must never enter the build context.
+.env
+.env.*
+**/*.db*
+
+# Local override configs may contain secrets.
+**/application-local.yml
+**/application-local.properties
+
+# Logs and IDE metadata are pure build-context noise.
+*.log
+logs/
+.idea/
+.vscode/

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Custom Spring JDBC error-code mapping for SQLite.
+
+  sqlite-jdbc reports EVERY constraint violation (UNIQUE, FOREIGN KEY,
+  NOT NULL, CHECK) as primary error code 19 (SQLITE_CONSTRAINT) with a
+  null SQLState, and the stock sql-error-codes.xml has no "SQLite" entry.
+  Without this file such violations surface as UncategorizedSQLException;
+  with it they translate to DataIntegrityViolationException, so repository
+  callers can rely on Spring's DataAccessException hierarchy (AGENTS.md:
+  constraint violations must fail fast, never be swallowed — see the
+  ON CONFLICT(...) DO NOTHING idempotent inserts which only swallow the
+  named UNIQUE conflict).
+-->
+<beans xmlns="http://www.springframework.org/schema/beans"
+       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+       xsi:schemaLocation="http://www.springframework.org/schema/beans https://www.springframework.org/schema/beans/spring-beans.xsd">
+
+    <bean id="SQLite" class="org.springframework.jdbc.support.SQLErrorCodes">
+        <property name="badSqlGrammarCodes">
+            <list>
+                <value>1</value> <!-- SQLITE_ERROR -->
+            </list>
+        </property>
+        <property name="dataIntegrityViolationCodes">
+            <list>
+                <!-- SQLITE_CONSTRAINT: all constraint sub-codes report primary code 19 -->
+                <value>19</value>
+            </list>
+        </property>
+        <property name="cannotAcquireLockCodes">
+            <list>
+                <value>5</value> <!-- SQLITE_BUSY -->
+                <value>6</value> <!-- SQLITE_LOCKED -->
+            </list>
+        </property>
+    </bean>
+</beans>

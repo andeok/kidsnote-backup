@@ -46,6 +46,8 @@
     </dependencies>
 
     <build>
+        <!-- Fixed JAR name so the Dockerfile can copy a single deterministic path. -->
+        <finalName>app</finalName>
         <plugins>
             <plugin>
                 <groupId>org.springframework.boot</groupId>

@@ -10,7 +10,9 @@ app:
   sqlite:
     # SQLite database file path (":memory:" is also supported).
     # Parent directories are created automatically for file databases.
-    path: ./data/kidsnote-backup.db
+    # In Docker the path is injected via APP_SQLITE_PATH (see docker-compose.yml);
+    # outside Docker it defaults to ./data/kidsnote-backup.db.
+    path: ${APP_SQLITE_PATH:./data/kidsnote-backup.db}
   crypto:
     # Base64-encoded 32-byte (256-bit) master key. MUST be provided via the
     # KIDSNOTE_MASTER_KEY environment variable in production. Never hardcode

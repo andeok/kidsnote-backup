@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1
+#
+# Kidsnote Auto-Backup Service - lightweight multi-stage build.
+# Target: 1GB RAM VM (SPEC.md section 2). Both stages are published for
+# ARM64 and AMD64, so the same Dockerfile works on ARM cloud VMs and x86 hosts.
+
+# ---------- Build stage: JDK 25 + Maven ----------
+FROM maven:3.9-eclipse-temurin-25 AS build
+WORKDIR /build
+# Resolve dependencies first so the (small) source layer is the only thing
+# that changes on code edits.
+COPY pom.xml .
+RUN mvn -B -ntp dependency:go-offline
+COPY src ./src
+RUN mvn -B -ntp package -DskipTests
+
+# ---------- Runtime stage: lightweight JRE 25 ----------
+FROM eclipse-temurin:25-jre-noble
+
+# SPEC.md section 2: 1GB RAM VM -> small heap + SerialGC (no G1 overhead).
+# MaxMetaspaceSize caps the non-heap area so the container keeps headroom
+# under the compose mem_limit (640m) for code cache, threads, SQLite mmap.
+ENV JAVA_OPTS="-Xms64m -Xmx384m -XX:MaxMetaspaceSize=128m -XX:+UseSerialGC"
+
+# Dedicated non-root user with a FIXED uid/gid 10001:10001. The noble base
+# image already ships its own `ubuntu` user at 1000:1000, so we deliberately
+# do not reuse that id — a fixed 10001 makes the build deterministic and free
+# of any collision with base-image users. Which uid/gid the container PROCESS
+# runs as is chosen at runtime (docker-compose `user:`); the jar is copied
+# world-readable (0444) and /app is 0755 so ANY non-root user can read it.
+RUN groupadd --system --gid 10001 app \
+    && useradd --system --uid 10001 --gid 10001 \
+       --home-dir /app --shell /usr/sbin/nologin app \
+    && mkdir -p /app/data /app/staging /app/outbox \
+    && chown -R app:app /app \
+    && chmod 0755 /app /app/data /app/staging /app/outbox
+
+WORKDIR /app
+# finalName=app in pom.xml makes this a single deterministic path (no wildcard).
+# --chmod=0444: world-readable, so the container can run as any non-root
+# user: UID:GID (e.g. the host user via compose `user:`) and still read the jar.
+COPY --from=build --chown=app:app --chmod=0444 /build/target/app.jar /app/app.jar
+
+USER app
+EXPOSE 8080
+
+# $JAVA_OPTS is intentionally word-split so operators can override the heap
+# flags via `docker run -e JAVA_OPTS=...`; exec replaces sh so java becomes
+# PID 1 and receives SIGTERM directly.
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"]

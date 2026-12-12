@@ -28,6 +28,8 @@ logs/
 # Environment / local override files (may contain secrets - never commit)
 .env
 .env.*
+# ...but the example template has no secrets and must stay trackable
+!.env.example
 application-local.yml
 application-local.properties
 

@@ -1,0 +1,49 @@
+# Kidsnote Auto-Backup Service - single lightweight container for a 1GB RAM VM.
+# A Caddy/Nginx reverse proxy on the host terminates HTTPS and forwards to
+# 127.0.0.1:8080; the app port is therefore bound to loopback only.
+#
+# Required before `docker compose up`:
+#   export KIDSNOTE_MASTER_KEY="$(openssl rand -base64 32)"   # or put it in .env
+#
+# Create the host bind-mount directories with your login user first:
+#   mkdir -p data staging outbox
+#
+# How the uid/gid works: the image always builds its own non-root `app` user
+# as FIXED 10001:10001 and ships app.jar as 0444 (world-readable), so the
+# image itself never collides with the base image's `ubuntu` (1000:1000). The
+# container PROCESS, however, runs as ${APP_UID:-1000}:${APP_GID:-1000} — your
+# host user (default 1000:1000; check with `id -u` / `id -g`, override in .env
+# if different) — so it can write directly into the pre-created ./data,
+# ./staging, ./outbox bind mounts without any permission conflict.
+services:
+  kidsnote-backup:
+    build: .
+    container_name: kidsnote-backup
+    restart: unless-stopped
+    # Runtime process uid/gid = the host user that owns ./data, ./staging,
+    # ./outbox. (Only the process identity is overridden here; the image's
+    # own `app` user stays fixed at 10001:10001 and app.jar is 0444.)
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    # Hard memory cap for the whole container. The JVM heap stays at -Xmx384m
+    # (JAVA_OPTS in the Dockerfile); the remaining headroom covers Metaspace
+    # (capped at 128m), code cache, threads and SQLite mmap on the 1GB VM.
+    mem_limit: 640m
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      # REQUIRED, never hardcoded: Base64-encoded 32-byte AES-256 master key.
+      # `docker compose` refuses to start when it is missing.
+      KIDSNOTE_MASTER_KEY: ${KIDSNOTE_MASTER_KEY:?KIDSNOTE_MASTER_KEY must be set}
+      # SQLite database file inside the mounted ./data volume.
+      APP_SQLITE_PATH: /app/data/kidsnote-backup.db
+      TZ: Asia/Seoul
+    volumes:
+      - ./data:/app/data
+      - ./staging:/app/staging
+      - ./outbox:/app/outbox
+    # Cap container logs to protect the small VM disk.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
