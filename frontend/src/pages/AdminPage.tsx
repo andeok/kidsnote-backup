@@ -69,6 +69,8 @@ export function AdminPage() {
   const [batchLoading, setBatchLoading] = useState(true);
   const [batchRunning, setBatchRunning] = useState(false);
   const [triggering, setTriggering] = useState(false);
+  // Optional KST since-date (YYYY-MM-DD) for a manual backfill batch run.
+  const [batchSinceDate, setBatchSinceDate] = useState('');
 
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -220,8 +222,15 @@ export function AdminPage() {
     setError('');
     setNotice('');
     setTriggering(true);
+    const sinceDate = batchSinceDate.trim();
     try {
-      await api.post<{ status: string }>('/api/admin/batch/run');
+      // Empty date -> legacy body-less POST (incremental backup); a set date
+      // sends { sinceDate } so the backend backfills from that KST day 00:00.
+      if (sinceDate) {
+        await api.post<{ status: string }>('/api/admin/batch/run', { sinceDate });
+      } else {
+        await api.post<{ status: string }>('/api/admin/batch/run');
+      }
       if (!mountedRef.current) return;
       setNotice('백업 배치가 시작되었습니다 (202 Accepted). 완료되면 결과가 표시됩니다.');
       setBatchRunning(true);
@@ -378,6 +387,29 @@ export function AdminPage() {
             >
               {batchRunning ? '실행 중' : '대기 중'}
             </span>
+          )}
+        </div>
+
+        <div className="flex items-end gap-2">
+          <div className="flex-1">
+            <Field
+              label="수집 시작일 (선택 · KST 기준)"
+              htmlFor="batch-since-date"
+              hint="비워두면 최근 게시물만 증분 백업합니다. 날짜를 지정하면 해당 날짜 00:00 이후의 알림장·앨범 사진을 모두 수집합니다."
+            >
+              <input
+                id="batch-since-date"
+                className={inputClass}
+                type="date"
+                value={batchSinceDate}
+                onChange={(e) => setBatchSinceDate(e.target.value)}
+              />
+            </Field>
+          </div>
+          {batchSinceDate && (
+            <button type="button" className={buttonSecondary} onClick={() => setBatchSinceDate('')}>
+              초기화
+            </button>
           )}
         </div>
 

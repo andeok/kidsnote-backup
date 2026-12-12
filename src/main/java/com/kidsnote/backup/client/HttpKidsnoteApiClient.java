@@ -108,6 +108,7 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
     private final boolean allowLocalUrls;
     private final long maxDownloadBytes;
     private final int maxPagesPerFeed;
+    private final int backfillMaxPagesPerFeed;
 
     public HttpKidsnoteApiClient(
             @Qualifier("kidsnoteApiHttpClient") HttpClient kidsnoteApiHttpClient,
@@ -125,6 +126,7 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
         this.allowLocalUrls = properties.isAllowLocalUrls();
         this.maxDownloadBytes = properties.getMaxDownloadBytes();
         this.maxPagesPerFeed = Math.max(1, properties.getKidsnoteMaxPagesPerFeed());
+        this.backfillMaxPagesPerFeed = Math.max(1, properties.getKidsnoteBackfillMaxPagesPerFeed());
     }
 
     @Override
@@ -256,18 +258,41 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
 
     @Override
     public List<KidsnoteReportImage> fetchReportImages(String sessionId, String childId) {
+        return fetchReportImages(sessionId, childId, null);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>When {@code sinceInclusive} is non-null (admin backfill run) the page
+     * cap switches from {@code kidsnoteMaxPagesPerFeed} to
+     * {@code kidsnoteBackfillMaxPagesPerFeed}, entries taken strictly before
+     * {@code sinceInclusive} are excluded from the result, and — because the
+     * feed is newest-first — pagination stops early as soon as a page has
+     * dated entries and ALL of them are older than {@code sinceInclusive}.
+     * A {@code null} {@code sinceInclusive} keeps the legacy incremental
+     * behavior (cap {@code kidsnoteMaxPagesPerFeed}, no filtering, no early
+     * stop).</p>
+     */
+    @Override
+    public List<KidsnoteReportImage> fetchReportImages(String sessionId, String childId, Instant sinceInclusive) {
         // sessionId/childId are secrets: they appear only in the request, never
         // in logs or exceptions. The stateless client attaches them solely via
         // this explicit Cookie header (C-1). M-2: the child id must pass the
         // whitelist before it is placed into a URL path segment; whitelist
         // characters are URL-unreserved, so no further encoding is needed.
         validateChildId(childId);
+        int maxPages = (sinceInclusive == null)
+                ? Math.max(1, maxPagesPerFeed)
+                : Math.max(1, backfillMaxPagesPerFeed);
         List<KidsnoteReportImage> result = new ArrayList<>();
-        result.addAll(fetchFeed(sessionId, childId, REPORTS_SUFFIX, REPORT_ID_PREFIX, REPORT_IMAGE_ID_PREFIX, false));
+        result.addAll(fetchFeed(sessionId, childId, REPORTS_SUFFIX, REPORT_ID_PREFIX, REPORT_IMAGE_ID_PREFIX,
+                false, sinceInclusive, maxPages));
         // Some institutions do not use the album feature: a 404 there is
         // tolerated as an empty feed (302/401/403/text/html still raise
         // SessionExpiredException inside fetchFeed via ensureSessionAlive).
-        result.addAll(fetchFeed(sessionId, childId, ALBUMS_SUFFIX, ALBUM_ID_PREFIX, ALBUM_IMAGE_ID_PREFIX, true));
+        result.addAll(fetchFeed(sessionId, childId, ALBUMS_SUFFIX, ALBUM_ID_PREFIX, ALBUM_IMAGE_ID_PREFIX,
+                true, sinceInclusive, maxPages));
         return result;
     }
 
@@ -276,15 +301,18 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
      * {@code sessionid} cookie. {@code next} is resolved against the CURRENT
      * page URL (so query-only relative refs like {@code ?page=2} keep the feed
      * path) and followed only while it stays on the SAME scheme/host/port as
-     * the configured base URL and the {@code maxPagesPerFeed} cap is not
-     * reached; a foreign origin would leak the session cookie (SSRF), so it
-     * aborts before any request is sent.
+     * the configured base URL and the {@code maxPages} cap is not reached; a
+     * foreign origin would leak the session cookie (SSRF), so it aborts before
+     * any request is sent. When {@code sinceInclusive} is non-null, pagination
+     * additionally stops early on the first page whose dated entries are all
+     * older than {@code sinceInclusive} (newest-first feed).
      */
     private List<KidsnoteReportImage> fetchFeed(String sessionId, String childId,
-            String pathSuffix, String reportIdPrefix, String imageIdPrefix, boolean tolerateNotFound) {
+            String pathSuffix, String reportIdPrefix, String imageIdPrefix, boolean tolerateNotFound,
+            Instant sinceInclusive, int maxPages) {
         List<KidsnoteReportImage> result = new ArrayList<>();
         URI current = uri(CHILD_FEED_PREFIX + childId + pathSuffix);
-        for (int page = 1; page <= maxPagesPerFeed && current != null; page++) {
+        for (int page = 1; page <= maxPages && current != null; page++) {
             HttpResponse<String> response = sendApi(getJson(current, sessionId));
             ensureSessionAlive(response);
             int status = response.statusCode();
@@ -295,9 +323,15 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
                 throw new KidsnoteApiException("Kidsnote feed request returned an unexpected status");
             }
             JsonNode root = parseJson(response.body());
-            parseFeedPage(root, reportIdPrefix, imageIdPrefix, result);
-            if (page == maxPagesPerFeed) {
-                break; // safety cap: never follow `next` beyond maxPagesPerFeed pages
+            boolean allDatedItemsOlderThanSince = parseFeedPage(root, reportIdPrefix, imageIdPrefix, result, sinceInclusive);
+            if (allDatedItemsOlderThanSince) {
+                // Backfill early stop: the feed is newest-first, so once a page
+                // has dated entries and every one of them is older than
+                // sinceInclusive, no later page can contain anything newer.
+                break;
+            }
+            if (page == maxPages) {
+                break; // safety cap: never follow `next` beyond maxPages pages
             }
             String next = textOrNull(root, "next");
             if (next == null || next.isBlank()) {
@@ -316,13 +350,24 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
         return result;
     }
 
-    /** Parses one DRF page: {@code results[]} with {@code attached_images[]}. */
-    private static void parseFeedPage(JsonNode root, String reportIdPrefix, String imageIdPrefix,
-            List<KidsnoteReportImage> out) {
+    /**
+     * Parses one DRF page: {@code results[]} with {@code attached_images[]}.
+     * When {@code sinceInclusive} is non-null, entries whose {@code takenAt}
+     * is strictly before the bound are excluded from {@code out}.
+     *
+     * @return {@code true} when {@code sinceInclusive} is non-null AND the page
+     *         had at least one dated entry AND every dated entry is older than
+     *         {@code sinceInclusive} (signal for the caller to stop following
+     *         {@code next} early)
+     */
+    private static boolean parseFeedPage(JsonNode root, String reportIdPrefix, String imageIdPrefix,
+            List<KidsnoteReportImage> out, Instant sinceInclusive) {
         JsonNode results = root.path("results");
         if (!results.isArray()) {
-            return;
+            return false;
         }
+        boolean sawDatedItem = false;
+        boolean allDatedItemsBeforeSince = true;
         for (JsonNode item : results) {
             String rawId = textOrNull(item, "id");
             String reportId = (rawId == null || rawId.isBlank()) ? null : reportIdPrefix + rawId;
@@ -331,6 +376,17 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
                 created = textOrNull(item, "created_at");
             }
             Instant takenAt = parseInstant(created);
+            if (sinceInclusive != null && takenAt != null) {
+                sawDatedItem = true;
+                if (!takenAt.isBefore(sinceInclusive)) {
+                    allDatedItemsBeforeSince = false;
+                }
+            }
+            // Backfill filter: entries taken strictly before sinceInclusive are
+            // excluded from collection (the bound itself is inclusive).
+            if (sinceInclusive != null && takenAt != null && takenAt.isBefore(sinceInclusive)) {
+                continue;
+            }
             JsonNode images = item.path("attached_images");
             if (!images.isArray()) {
                 continue;
@@ -364,6 +420,7 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
                 out.add(new KidsnoteReportImage(reportId, imageIdPrefix + imageId, imageUrl, takenAt, fileName));
             }
         }
+        return sinceInclusive != null && sawDatedItem && allDatedItemsBeforeSince;
     }
 
     /**

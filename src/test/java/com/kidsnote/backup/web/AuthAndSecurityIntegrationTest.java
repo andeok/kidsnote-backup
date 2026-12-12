@@ -354,13 +354,14 @@ class AuthAndSecurityIntegrationTest extends WebIntegrationTestSupport {
                 .andExpect(status().isForbidden());
 
         // first trigger -> 202 Accepted (async, request thread returns immediately)
-        when(backupBatchService.triggerManualRunAsync()).thenReturn(true);
+        // (body-less POST -> the controller calls triggerManualRunAsync(null))
+        when(backupBatchService.triggerManualRunAsync(org.mockito.ArgumentMatchers.isNull())).thenReturn(true);
         mockMvc.perform(withAuth(post("/api/admin/batch/run"), admin))
                 .andExpect(status().isAccepted())
                 .andExpect(jsonPath("$.status").value("STARTED"));
 
         // already running -> 409
-        when(backupBatchService.triggerManualRunAsync()).thenReturn(false);
+        when(backupBatchService.triggerManualRunAsync(org.mockito.ArgumentMatchers.isNull())).thenReturn(false);
         mockMvc.perform(withAuth(post("/api/admin/batch/run"), admin))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("BATCH_ALREADY_RUNNING"));

@@ -1,6 +1,10 @@
 package com.kidsnote.backup.web;
 
 import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 
 import jakarta.validation.Valid;
@@ -21,6 +25,7 @@ import com.kidsnote.backup.security.SecurityUtils;
 import com.kidsnote.backup.service.BackupBatchService;
 import com.kidsnote.backup.service.BatchRunSummary;
 import com.kidsnote.backup.service.InviteCodeService;
+import com.kidsnote.backup.web.dto.BatchRunRequest;
 import com.kidsnote.backup.web.dto.InviteCodeCreateRequest;
 import com.kidsnote.backup.web.dto.MiscResponses.BatchRunResponse;
 import com.kidsnote.backup.web.dto.MiscResponses.BatchStatusResponse;
@@ -94,10 +99,29 @@ public class AdminController {
      * itself executes on a single background thread (no Tomcat thread is held,
      * no reverse-proxy 504). When a batch is already running the lock is not
      * acquired and this endpoint answers {@code 409 Conflict}.
+     *
+     * <p>The body is OPTIONAL (backward compatible): a missing body or a
+     * null/blank {@code sinceDate} triggers the legacy incremental run. A
+     * non-blank {@code sinceDate} must be an ISO {@code YYYY-MM-DD} date and is
+     * interpreted as the start of that day in {@code Asia/Seoul} (KST); the
+     * batch then backfills every report/album entry taken at or after that
+     * instant. An unparseable value answers {@code 400 INVALID_SINCE_DATE}.</p>
      */
     @PostMapping("/batch/run")
-    public ResponseEntity<BatchTriggerResponse> runBatch() {
-        if (!backupBatchService.triggerManualRunAsync()) {
+    public ResponseEntity<BatchTriggerResponse> runBatch(
+            @RequestBody(required = false) BatchRunRequest request) {
+        Instant sinceInclusive = null;
+        if (request != null && request.sinceDate() != null && !request.sinceDate().isBlank()) {
+            LocalDate sinceDate;
+            try {
+                sinceDate = LocalDate.parse(request.sinceDate().trim());
+            } catch (DateTimeParseException e) {
+                // Static message (AGENTS.md 1.1): the rejected value is never echoed.
+                throw ApiException.badRequest("INVALID_SINCE_DATE", "수집 시작일은 YYYY-MM-DD 형식이어야 합니다");
+            }
+            sinceInclusive = sinceDate.atStartOfDay(ZoneId.of("Asia/Seoul")).toInstant();
+        }
+        if (!backupBatchService.triggerManualRunAsync(sinceInclusive)) {
             throw ApiException.conflict("BATCH_ALREADY_RUNNING", "A batch run is already in progress");
         }
         return ResponseEntity.accepted().body(new BatchTriggerResponse("STARTED"));

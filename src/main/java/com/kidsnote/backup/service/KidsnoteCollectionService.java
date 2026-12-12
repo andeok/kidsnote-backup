@@ -123,7 +123,21 @@ public class KidsnoteCollectionService {
         this.webhookAlertService = webhookAlertService;
     }
 
+    /**
+     * Incremental collection (legacy behavior): equivalent to
+     * {@code collectActiveSources(null)} — no {@code sinceInclusive} bound.
+     */
     public CollectionSummary collectActiveSources() {
+        return collectActiveSources(null);
+    }
+
+    /**
+     * Collects all ACTIVE sources. When {@code sinceInclusive} is non-null
+     * (admin manual backfill run), the kidsnote feed is fetched with that
+     * bound so only entries taken at or after the instant are collected;
+     * {@code null} keeps the legacy incremental behavior.
+     */
+    public CollectionSummary collectActiveSources(Instant sinceInclusive) {
         int sourcesVisited = 0;
         int photosCollected = 0;
         int sourcesExpired = 0;
@@ -146,7 +160,7 @@ public class KidsnoteCollectionService {
             first = false;
             sourcesVisited++;
             try {
-                photosCollected += processSource(source);
+                photosCollected += processSource(source, sinceInclusive);
             } catch (SessionExpiredException e) {
                 // AGENTS.md 4장 시나리오 #1: mark EXPIRED, isolate, continue with next source.
                 sourceRepository.updateStatus(source.sourceId(), SourceStatus.EXPIRED);
@@ -169,7 +183,7 @@ public class KidsnoteCollectionService {
         return new CollectionSummary(sourcesVisited, photosCollected, sourcesExpired);
     }
 
-    private int processSource(KidsnoteSource source) {
+    private int processSource(KidsnoteSource source, Instant sinceInclusive) {
         // M-11: a source without any enabled subscribed target would produce
         // orphan staging files (photos with zero jobs are never cleaned), so skip it.
         List<DeliveryTarget> targets = targetRepository.findEnabledBySourceId(source.sourceId());
@@ -190,7 +204,7 @@ public class KidsnoteCollectionService {
             throw new SessionExpiredException();
         }
 
-        List<KidsnoteReportImage> images = kidsnoteApiClient.fetchReportImages(sessionId, childId);
+        List<KidsnoteReportImage> images = kidsnoteApiClient.fetchReportImages(sessionId, childId, sinceInclusive);
         int collected = 0;
         for (KidsnoteReportImage image : images) {
             if (Thread.currentThread().isInterrupted()) {

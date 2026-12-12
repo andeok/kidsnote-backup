@@ -91,3 +91,8 @@ app:
     # (reports/albums) in one collection run. `next` URLs pointing to another
     # origin are always rejected before any request is sent.
     kidsnote-max-pages-per-feed: 3
+    # Backfill cap for manual admin runs with an explicit sinceDate: max pages
+    # per feed (default 50 = up to 1,000 report + 1,000 album images per run).
+    # Feeds are newest-first, so a page whose dated entries are all older than
+    # sinceDate ends pagination early.
+    kidsnote-backfill-max-pages-per-feed: 50

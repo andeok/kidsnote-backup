@@ -2,6 +2,7 @@ package com.kidsnote.backup.client;
 
 import java.net.URI;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
 
 /**
@@ -34,6 +35,28 @@ public interface KidsnoteApiClient {
      * @throws KidsnoteApiException     on transport/protocol errors
      */
     List<KidsnoteReportImage> fetchReportImages(String sessionId, String childId);
+
+    /**
+     * Fetches the report image list for a child, optionally restricted to
+     * entries taken at or after {@code sinceInclusive} (inclusive lower
+     * bound). A {@code null} {@code sinceInclusive} means "incremental":
+     * identical to {@link #fetchReportImages(String, String)}.
+     *
+     * <p>Default implementation delegates to the two-argument method so
+     * existing mock/stub implementations stay 100% source- and
+     * binary-compatible.</p>
+     *
+     * @param sessionId       kidsnote {@code sessionid} cookie value (secret)
+     * @param childId         kidsnote child id (secret)
+     * @param sinceInclusive  inclusive lower bound for the entry timestamp, or
+     *                        {@code null} for the legacy incremental behavior
+     * @throws SessionExpiredException on 301/302/303/307/308, 401, 403 or a
+     *                                   {@code text/html} response (never followed/never retried)
+     * @throws KidsnoteApiException     on transport/protocol errors
+     */
+    default List<KidsnoteReportImage> fetchReportImages(String sessionId, String childId, Instant sinceInclusive) {
+        return fetchReportImages(sessionId, childId);
+    }
 
     /**
      * Downloads one CDN image into {@code destination} atomically: bytes

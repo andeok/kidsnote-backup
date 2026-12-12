@@ -405,4 +405,59 @@ describe('AdminPage', () => {
     expect(screen.getByText('ABCD-EFGH-1234-XYZ')).toBeInTheDocument();
     await waitFor(() => expect(listGetCalls(fetchMock).length).toBeGreaterThan(getsBefore));
   });
+
+  it('sends no request body when the since date is empty (legacy POST /api/admin/batch/run)', async () => {
+    vi.useFakeTimers();
+    setXsrfCookie('tok');
+    const fetchMock = stubAdmin();
+    renderWithProviders(<AdminPage />, { user: TEST_ADMIN });
+    await act(async () => {});
+    expect(screen.getByText('대기 중')).toBeInTheDocument();
+
+    // the date input exists but stays empty; no 초기화 button while empty
+    const dateInput = screen.getByLabelText('수집 시작일 (선택 · KST 기준)') as HTMLInputElement;
+    expect(dateInput).toHaveValue('');
+    expect(screen.queryByRole('button', { name: '초기화' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '지금 백업 실행' }));
+    await act(async () => {});
+
+    const runCall = fetchMock.mock.calls.find(
+      ([url, init]) => url === '/api/admin/batch/run' && (init as RequestInit).method === 'POST',
+    );
+    expect(runCall).toBeDefined();
+    expect((runCall![1] as RequestInit).body).toBeUndefined();
+    expect(((runCall![1] as RequestInit).headers as Record<string, string>)['Content-Type']).toBeUndefined();
+  });
+
+  it('sends {"sinceDate":"2026-04-01"} when a since date is entered, and 초기화 clears it', async () => {
+    vi.useFakeTimers();
+    setXsrfCookie('tok');
+    const fetchMock = stubAdmin();
+    renderWithProviders(<AdminPage />, { user: TEST_ADMIN });
+    await act(async () => {});
+    expect(screen.getByText('대기 중')).toBeInTheDocument();
+
+    const dateInput = screen.getByLabelText('수집 시작일 (선택 · KST 기준)') as HTMLInputElement;
+    fireEvent.change(dateInput, { target: { value: '2026-04-01' } });
+    expect(dateInput).toHaveValue('2026-04-01');
+
+    // 초기화 button appears only while a date is set and clears it
+    const clearButton = screen.getByRole('button', { name: '초기화' });
+    fireEvent.click(clearButton);
+    expect(dateInput).toHaveValue('');
+    expect(screen.queryByRole('button', { name: '초기화' })).toBeNull();
+
+    // re-enter the date and trigger: the body carries sinceDate
+    fireEvent.change(dateInput, { target: { value: '2026-04-01' } });
+    fireEvent.click(screen.getByRole('button', { name: '지금 백업 실행' }));
+    await act(async () => {});
+
+    const runCall = fetchMock.mock.calls.find(
+      ([url, init]) => url === '/api/admin/batch/run' && (init as RequestInit).method === 'POST',
+    );
+    expect(runCall).toBeDefined();
+    expect(JSON.parse((runCall![1] as RequestInit).body as string)).toEqual({ sinceDate: '2026-04-01' });
+    expect(((runCall![1] as RequestInit).headers as Record<string, string>)['Content-Type']).toBe('application/json');
+  });
 });

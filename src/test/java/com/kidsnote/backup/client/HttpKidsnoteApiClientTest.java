@@ -867,4 +867,145 @@ class HttpKidsnoteApiClientTest {
         // the login request itself never carried a Cookie header either
         assertNull(lastLoginRequestCookie.get());
     }
+
+    // ---------- sinceInclusive backfill: filtering + early pagination stop + backfill cap ----------
+
+    private static final java.time.Instant SINCE = java.time.Instant.parse("2026-05-01T00:00:00Z");
+
+    private void stubThreeReportPages() {
+        String page2 = base + "/api/v1_2/children/child-1/reports/?page=2&page_size=20";
+        String page3 = base + "/api/v1_2/children/child-1/reports/?page=3&page_size=20";
+        // page 1: one entry after `since`, one exactly AT `since` (inclusive -> kept),
+        // one before (excluded), one undated (kept); next -> page 2
+        reportsBodiesByQuery.put(PAGE1_QUERY, """
+                {"results":[
+                  {"id":1,"created":"2026-05-20T15:30:00+09:00","attached_images":[
+                    {"id":11,"original":"http://127.0.0.1:1/cdn/p1-new.jpg"}]},
+                  {"id":2,"created":"2026-04-20T10:00:00+09:00","attached_images":[
+                    {"id":12,"original":"http://127.0.0.1:1/cdn/p1-old.jpg"}]},
+                  {"id":3,"attached_images":[
+                    {"id":13,"original":"http://127.0.0.1:1/cdn/p1-undated.jpg"}]},
+                  {"id":8,"created":"2026-05-01T09:00:00+09:00","attached_images":[
+                    {"id":18,"original":"http://127.0.0.1:1/cdn/p1-at-since.jpg"}]}
+                ],"next":"%s"}
+                """.formatted(page2));
+        // page 2: every DATED entry is before `since` (plus one undated) -> early stop, page 3 never fetched
+        reportsBodiesByQuery.put("page=2&page_size=20", """
+                {"results":[
+                  {"id":4,"created":"2026-04-10T00:00:00Z","attached_images":[
+                    {"id":14,"original":"http://127.0.0.1:1/cdn/p2-old1.jpg"}]},
+                  {"id":5,"created":"2026-04-01T00:00:00Z","attached_images":[
+                    {"id":15,"original":"http://127.0.0.1:1/cdn/p2-old2.jpg"}]},
+                  {"id":6,"attached_images":[
+                    {"id":16,"original":"http://127.0.0.1:1/cdn/p2-undated.jpg"}]}
+                ],"next":"%s"}
+                """.formatted(page3));
+        // page 3: must NEVER be requested during a backfill (it even has a newer entry)
+        reportsBodiesByQuery.put("page=3&page_size=20", """
+                {"results":[
+                  {"id":7,"created":"2026-05-25T00:00:00Z","attached_images":[
+                    {"id":17,"original":"http://127.0.0.1:1/cdn/p3-newer.jpg"}]}
+                ],"next":null}
+                """);
+    }
+
+    @Test
+    void sinceInclusiveExcludesOlderEntriesAndStopsPaginationEarlyOnAllOldPage() {
+        stubThreeReportPages();
+
+        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-1", SINCE);
+
+        // page 1 (mixed) + page 2 (all dated entries older than SINCE) fetched; page 3 NOT requested
+        assertEquals(2, reportsHits.get(), "early stop: the all-old page 2 must end pagination before page 3");
+        assertEquals(1, albumsHits.get(), "albums feed still runs once");
+        // collected: the new entry, the entry exactly AT SINCE (inclusive bound), and both
+        // undated entries; the three pre-SINCE entries are excluded
+        assertEquals(4, images.size());
+        assertEquals("report_11", images.get(0).imageId());
+        assertEquals(java.time.Instant.parse("2026-05-20T06:30:00Z"), images.get(0).takenAt(),
+                "2026-05-20T15:30:00+09:00 == 2026-05-20T06:30:00Z, after SINCE -> kept");
+        assertEquals("report_13", images.get(1).imageId(), "undated entries are kept (only dated pre-since entries are excluded)");
+        assertEquals("report_18", images.get(2).imageId(), "an entry exactly AT sinceInclusive is kept (inclusive bound)");
+        assertEquals(SINCE, images.get(2).takenAt());
+        assertEquals("report_16", images.get(3).imageId());
+        for (KidsnoteReportImage img : images) {
+            assertFalse(img.imageId().equals("report_12") || img.imageId().equals("report_14") || img.imageId().equals("report_15"),
+                    "entries taken before sinceInclusive must be excluded: " + img.imageId());
+        }
+        assertFalse(images.stream().anyMatch(img -> img.imageId().equals("report_17")),
+                "page 3 was never requested, so its entry cannot appear");
+    }
+
+    @Test
+    void twoArgFetchWithoutSinceKeepsLegacyBehaviorOnSamePages() {
+        stubThreeReportPages();
+
+        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-1");
+
+        // legacy: no filtering, no early stop; default cap kidsnoteMaxPagesPerFeed=3 -> pages 1-3
+        assertEquals(3, reportsHits.get(), "without sinceInclusive the maxPagesPerFeed cap applies (no early stop)");
+        assertEquals(8, images.size(), "all entries of pages 1-3 are collected, including pre-since ones");
+        assertTrue(images.stream().anyMatch(img -> img.imageId().equals("report_12")), "old entry kept without since");
+        assertTrue(images.stream().anyMatch(img -> img.imageId().equals("report_17")), "page 3 reached under the legacy cap");
+    }
+
+    @Test
+    void backfillMaxPagesPerFeedCapsPaginationWhenSinceInclusiveGiven() {
+        stubThreeReportPages();
+        // make every page "new enough" so only the CAP can stop pagination:
+        // page 3 has a dated entry after SINCE and no next, but we add page 4 via page 3's next instead.
+        String page4 = base + "/api/v1_2/children/child-1/reports/?page=4&page_size=20";
+        reportsBodiesByQuery.put("page=3&page_size=20", """
+                {"results":[
+                  {"id":7,"created":"2026-05-25T00:00:00Z","attached_images":[
+                    {"id":17,"original":"http://127.0.0.1:1/cdn/p3.jpg"}]}
+                ],"next":"%s"}
+                """.formatted(page4));
+        reportsBodiesByQuery.put("page=4&page_size=20", """
+                {"results":[
+                  {"id":8,"created":"2026-05-26T00:00:00Z","attached_images":[
+                    {"id":18,"original":"http://127.0.0.1:1/cdn/p4.jpg"}]}
+                ],"next":null}
+                """);
+        // page 2 now has a NEW dated entry too, so no early stop anywhere
+        reportsBodiesByQuery.put("page=2&page_size=20", """
+                {"results":[
+                  {"id":4,"created":"2026-05-10T00:00:00Z","attached_images":[
+                    {"id":14,"original":"http://127.0.0.1:1/cdn/p2-new.jpg"}]}
+                ],"next":"%s"}
+                """.formatted(base + "/api/v1_2/children/child-1/reports/?page=3&page_size=20"));
+
+        properties.setKidsnoteMaxPagesPerFeed(3);
+        properties.setKidsnoteBackfillMaxPagesPerFeed(2);
+        client = newClient(new HttpClientConfig().kidsnoteApiHttpClient(), new HttpClientConfig().cdnDownloadHttpClient());
+
+        // backfill (since != null) -> backfill cap 2 pages, even though 4 pages exist
+        // page 1 yields report_11/report_13/report_18 (report_12 is pre-SINCE), page 2 yields report_14
+        reportsHits.set(0);
+        List<KidsnoteReportImage> backfill = client.fetchReportImages("sess-SECRET-A", "child-1", SINCE);
+        assertEquals(2, reportsHits.get(), "backfillMaxPagesPerFeed=2 must cap the backfill at 2 pages (page 3/4 never requested)");
+        assertEquals(4, backfill.size());
+
+        // legacy (since == null) -> incremental cap 3 pages, no filtering
+        reportsHits.set(0);
+        List<KidsnoteReportImage> incremental = client.fetchReportImages("sess-SECRET-A", "child-1");
+        assertEquals(3, reportsHits.get(), "kidsnoteMaxPagesPerFeed=3 must still cap the incremental run at 3 pages");
+        assertEquals(6, incremental.size(), "pages 1-3 without filtering: 4 + 1 + 1 entries");
+
+        // clamping: a zero/negative backfill cap becomes exactly one page
+        for (int badCap : new int[] {0, -5}) {
+            properties.setKidsnoteBackfillMaxPagesPerFeed(badCap);
+            client = newClient(new HttpClientConfig().kidsnoteApiHttpClient(), new HttpClientConfig().cdnDownloadHttpClient());
+            reportsHits.set(0);
+            client.fetchReportImages("sess-SECRET-A", "child-1", SINCE);
+            assertEquals(1, reportsHits.get(), "backfillMaxPagesPerFeed=" + badCap + " must clamp to one page");
+        }
+    }
+
+    @Test
+    void backfillMaxPagesPerFeedDefaultsToFifty() {
+        assertEquals(50, new BackupProperties().getKidsnoteBackfillMaxPagesPerFeed(),
+                "default backfill cap is 50 pages per feed (= 1,000 entries per feed at page_size 20)");
+        assertEquals(3, new BackupProperties().getKidsnoteMaxPagesPerFeed(), "incremental cap unchanged");
+    }
 }

@@ -78,6 +78,15 @@ public class BackupProperties {
      */
     private int kidsnoteMaxPagesPerFeed = 3;
 
+    /**
+     * Backfill safety cap: maximum pages fetched per feed (reports / albums)
+     * when a manual batch runs with an explicit {@code sinceDate}
+     * (default 50 = up to 1,000 report + 1,000 album entries at page_size 20,
+     * {@code kidsnote-backfill-max-pages-per-feed}). The incremental run
+     * keeps using {@link #kidsnoteMaxPagesPerFeed}.
+     */
+    private int kidsnoteBackfillMaxPagesPerFeed = 50;
+
     public Path getStagingDir() {
         return stagingDir;
     }
@@ -204,6 +213,14 @@ public class BackupProperties {
 
     public void setKidsnoteMaxPagesPerFeed(int kidsnoteMaxPagesPerFeed) {
         this.kidsnoteMaxPagesPerFeed = kidsnoteMaxPagesPerFeed;
+    }
+
+    public int getKidsnoteBackfillMaxPagesPerFeed() {
+        return kidsnoteBackfillMaxPagesPerFeed;
+    }
+
+    public void setKidsnoteBackfillMaxPagesPerFeed(int kidsnoteBackfillMaxPagesPerFeed) {
+        this.kidsnoteBackfillMaxPagesPerFeed = kidsnoteBackfillMaxPagesPerFeed;
     }
 
     @Override

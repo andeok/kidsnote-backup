@@ -90,16 +90,25 @@ public class BackupBatchService {
      * Runs one full batch (collect -> deliver -> cleanup). Concurrent calls
      * are collapsed: only the first caller executes, the others get an
      * {@code executed=false} summary immediately. Synchronous — used by the
-     * scheduled triggers (Phase 3 compatible).
+     * scheduled triggers (Phase 3 compatible). Equivalent to
+     * {@code runBatch(null)}: incremental collection, no {@code sinceInclusive} bound.
      */
     public BatchRunSummary runBatch() {
+        return runBatch(null);
+    }
+
+    /**
+     * Runs one full batch, passing {@code sinceInclusive} down to the
+     * collection step ({@code null} = legacy incremental collection).
+     */
+    public BatchRunSummary runBatch(Instant sinceInclusive) {
         Instant now = clock.instant();
         if (!running.compareAndSet(false, true)) {
             log.warn("A batch is already running; skipping this trigger");
             return BatchRunSummary.skipped(now);
         }
         try {
-            BatchRunSummary summary = doRunBatch();
+            BatchRunSummary summary = doRunBatch(sinceInclusive);
             lastSummary.set(summary);
             return summary;
         } finally {
@@ -108,21 +117,34 @@ public class BackupBatchService {
     }
 
     /**
-     * Asynchronous manual trigger (H-5): atomically grabs the {@code running}
-     * lock and, when successful, executes the batch on a single background
-     * thread while the caller returns immediately.
+     * Asynchronous manual trigger (H-5). Equivalent to
+     * {@code triggerManualRunAsync(null)}: incremental collection.
      *
      * @return {@code true} when the batch was started; {@code false} when a
      *         batch is already running (caller should answer 409)
      */
     public boolean triggerManualRunAsync() {
+        return triggerManualRunAsync(null);
+    }
+
+    /**
+     * Asynchronous manual trigger (H-5): atomically grabs the {@code running}
+     * lock and, when successful, executes the batch on a single background
+     * thread while the caller returns immediately. {@code sinceInclusive}
+     * ({@code null} = incremental) restricts collection to entries taken at
+     * or after the instant (admin backfill run).
+     *
+     * @return {@code true} when the batch was started; {@code false} when a
+     *         batch is already running (caller should answer 409)
+     */
+    public boolean triggerManualRunAsync(Instant sinceInclusive) {
         if (!running.compareAndSet(false, true)) {
             return false;
         }
         try {
             manualExecutor.submit(() -> {
                 try {
-                    lastSummary.set(doRunBatch());
+                    lastSummary.set(doRunBatch(sinceInclusive));
                 } catch (RuntimeException e) {
                     // Never leak exception details (they can embed channel error content):
                     // class name only, same pattern as the batch services.
@@ -152,8 +174,12 @@ public class BackupBatchService {
     }
 
     private BatchRunSummary doRunBatch() {
+        return doRunBatch(null);
+    }
+
+    private BatchRunSummary doRunBatch(Instant sinceInclusive) {
         Instant startedAt = clock.instant();
-        CollectionSummary collection = collectionService.collectActiveSources();
+        CollectionSummary collection = collectionService.collectActiveSources(sinceInclusive);
         DeliverySummary delivery = deliveryService.deliverDueJobs();
         CleanupSummary cleanup = cleanupService.cleanup();
         Instant finishedAt = clock.instant();
