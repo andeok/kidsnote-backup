@@ -1,0 +1,105 @@
+package com.kidsnote.backup.util;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.awt.image.BufferedImage;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+
+import org.apache.commons.imaging.Imaging;
+import org.apache.commons.imaging.common.ImageMetadata;
+import org.apache.commons.imaging.formats.jpeg.JpegImageMetadata;
+import org.apache.commons.imaging.formats.tiff.TiffField;
+import org.apache.commons.imaging.formats.tiff.constants.ExifTagConstants;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/**
+ * Unit tests for {@link ExifNormalizer}: writing EXIF DateTimeOriginal in
+ * KST ("yyyy:MM:dd HH:mm:ss") via Apache Commons Imaging, and safe pass-
+ * through of non-JPEG / corrupt files (collection must never fail over EXIF).
+ */
+class ExifNormalizerTest {
+
+    @TempDir
+    Path tempDir;
+
+    private final ExifNormalizer normalizer = new ExifNormalizer();
+
+    @BeforeAll
+    static void headless() {
+        System.setProperty("java.awt.headless", "true");
+    }
+
+    @Test
+    void writesDateTimeOriginalInKstFormat() throws Exception {
+        Path jpg = tempDir.resolve("photo.jpg");
+        writeMinimalJpeg(jpg);
+        assertNull(readDateTimeOriginal(jpg), "fresh JPEG has no DateTimeOriginal yet");
+
+        // 2026-05-20T06:30:00Z == 2026-05-20 15:30:00 KST
+        boolean applied = normalizer.normalize(jpg, Instant.parse("2026-05-20T06:30:00Z"));
+        assertTrue(applied);
+        assertEquals("2026:05:20 15:30:00", readDateTimeOriginal(jpg));
+
+        // re-normalizing overwrites the previous value (KST boundary: 15:04:05Z == next day 00:04:05 KST)
+        assertTrue(normalizer.normalize(jpg, Instant.parse("2026-01-02T15:04:05Z")));
+        assertEquals("2026:01:03 00:04:05", readDateTimeOriginal(jpg));
+
+        assertFalse(Files.exists(tempDir.resolve("photo.jpg.exif.tmp")), "temp file must be moved away");
+    }
+
+    @Test
+    void nonJpegFilePassesThroughUnchanged() throws Exception {
+        Path png = tempDir.resolve("image.png");
+        byte[] pngBytes = new byte[] {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n', 1, 2, 3, 4};
+        Files.write(png, pngBytes);
+
+        boolean applied = normalizer.normalize(png, Instant.parse("2026-05-20T06:30:00Z"));
+        assertFalse(applied, "non-JPEG must not be rewritten");
+        org.junit.jupiter.api.Assertions.assertArrayEquals(pngBytes, Files.readAllBytes(png),
+                "original bytes must be preserved");
+    }
+
+    @Test
+    void corruptJpegKeepsOriginalBytesAndDoesNotThrow() throws Exception {
+        Path broken = tempDir.resolve("broken.jpg");
+        byte[] garbage = new byte[] {(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, 0x00, 0x11, 0x22, 0x33};
+        Files.write(broken, garbage);
+
+        boolean applied = normalizer.normalize(broken, Instant.parse("2026-05-20T06:30:00Z"));
+        assertFalse(applied, "unparsable EXIF must not fail the collection");
+        org.junit.jupiter.api.Assertions.assertArrayEquals(garbage, Files.readAllBytes(broken),
+                "original file must be preserved on failure");
+        assertFalse(Files.exists(tempDir.resolve("broken.jpg.exif.tmp")), "temp file must be cleaned up");
+    }
+
+    private static void writeMinimalJpeg(Path file) throws Exception {
+        // commons-imaging 1.0.0-alpha6 cannot ENCODE jpeg (Jpeg-Custom is read-only),
+        // so the fixture JPEG is produced with the JDK's ImageIO and only READ/rewritten
+        // through commons-imaging.
+        BufferedImage image = new BufferedImage(16, 16, BufferedImage.TYPE_INT_RGB);
+        image.setRGB(0, 0, 16, 16, new int[16 * 16], 0, 16);
+        javax.imageio.ImageIO.write(image, "jpg", file.toFile());
+    }
+
+    private static String readDateTimeOriginal(Path file) throws Exception {
+        ImageMetadata metadata = Imaging.getMetadata(file.toFile());
+        // commons-imaging alpha6 returns null when the JPEG has no metadata at all
+        if (metadata == null) {
+            return null;
+        }
+        assertTrue(metadata instanceof JpegImageMetadata, "expected JPEG metadata");
+        JpegImageMetadata jpeg = (JpegImageMetadata) metadata;
+        if (jpeg.getExif() == null) {
+            return null;
+        }
+        TiffField field = jpeg.findExifValueWithExactMatch(ExifTagConstants.EXIF_TAG_DATE_TIME_ORIGINAL);
+        return field == null ? null : field.getStringValue().trim();
+    }
+}

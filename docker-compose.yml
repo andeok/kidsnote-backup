@@ -36,6 +36,10 @@ services:
       KIDSNOTE_MASTER_KEY: ${KIDSNOTE_MASTER_KEY:?KIDSNOTE_MASTER_KEY must be set}
       # SQLite database file inside the mounted ./data volume.
       APP_SQLITE_PATH: /app/data/kidsnote-backup.db
+      # Phase 3 engine paths inside the mounted volumes (application.yml binds
+      # app.backup.staging-dir / app.backup.outbox-base-dir from these).
+      APP_STAGING_DIR: /app/staging
+      APP_OUTBOX_DIR: /app/outbox
       TZ: Asia/Seoul
     volumes:
       - ./data:/app/data

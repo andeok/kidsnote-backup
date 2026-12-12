@@ -37,6 +37,19 @@
             <artifactId>sqlite-jdbc</artifactId>
             <version>3.55.0.0</version>
         </dependency>
+        <!-- Jackson JSON parsing. Spring Boot 4.x ships Jackson 3 under the
+             tools.jackson.* packages (verified in the resolved
+             tools.jackson.core:jackson-databind jar), NOT com.fasterxml. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-json</artifactId>
+        </dependency>
+        <!-- EXIF DateTimeOriginal correction (SPEC.md 5.1). -->
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-imaging</artifactId>
+            <version>1.0.0-alpha6</version>
+        </dependency>
 
         <dependency>
             <groupId>org.springframework.boot</groupId>

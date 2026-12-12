@@ -51,6 +51,8 @@ class KidsnoteBackupApplicationTests {
     static void dynamicProperties(DynamicPropertyRegistry registry) {
         registry.add("app.sqlite.path", () -> tempDir.resolve("context-test.db").toString());
         registry.add("app.crypto.master-key", () -> TEST_MASTER_KEY);
+        // Phase 3: never let a @Scheduled batch fire during tests.
+        registry.add("app.backup.scheduling-enabled", () -> "false");
     }
 
     @Autowired

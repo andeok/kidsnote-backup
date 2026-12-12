@@ -18,3 +18,23 @@ app:
     # KIDSNOTE_MASTER_KEY environment variable in production. Never hardcode
     # a real key here; startup fails fast when it is missing or invalid.
     master-key: ${KIDSNOTE_MASTER_KEY:}
+  backup:
+    # Phase 3 collection/delivery/cleanup engine (SPEC.md 5.1-5.3).
+    # In Docker the staging/outbox paths are injected via env vars and point at
+    # the bind-mounted volumes (see docker-compose.yml).
+    staging-dir: ${APP_STAGING_DIR:./staging}
+    outbox-base-dir: ${APP_OUTBOX_DIR:./outbox}
+    kidsnote-base-url: ${KIDSNOTE_BASE_URL:https://www.kidsnote.com}
+    naver-mybox-base-url: ${NAVER_MYBOX_BASE_URL:https://mybox.naver.com}
+    # Rate limiting (AGENTS.md 2.2): random pause between sources (ms)...
+    source-delay-min-ms: 15000
+    source-delay-max-ms: 45000
+    # ...and random jitter before each image download (ms).
+    image-delay-min-ms: 500
+    image-delay-max-ms: 1500
+    # SPEC.md 5.3: unfinished photos older than this are force-expired (days).
+    staging-retention-days: 14
+    # SPEC.md 5.2: max retry attempts for retryable delivery failures.
+    max-retry-count: 10
+    # Set to false in tests so no @Scheduled batch fires during test runs.
+    scheduling-enabled: true

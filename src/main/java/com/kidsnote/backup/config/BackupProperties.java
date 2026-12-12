@@ -1,0 +1,150 @@
+package com.kidsnote.backup.config;
+
+import java.nio.file.Path;
+import java.nio.file.Paths;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+/**
+ * Runtime configuration of the collection / delivery / cleanup engine
+ * (SPEC.md 5.1-5.3), bound from {@code app.backup.*}.
+ *
+ * <p>Environment bindings (application.yml / docker-compose.yml):
+ * {@code APP_STAGING_DIR} -> stagingDir, {@code APP_OUTBOX_DIR} -> outboxBaseDir.
+ * No field here ever holds credentials; the class only carries paths, base
+ * URLs, pacing delays and retry policy.</p>
+ */
+@ConfigurationProperties(prefix = "app.backup")
+public class BackupProperties {
+
+    /** Local staging directory for downloaded photos (default ./staging, env APP_STAGING_DIR). */
+    private Path stagingDir = Paths.get("./staging");
+
+    /** Base directory every SFTP_OUTBOX target directory must stay inside (default ./outbox, env APP_OUTBOX_DIR). */
+    private Path outboxBaseDir = Paths.get("./outbox");
+
+    /** Kidsnote API base URL. */
+    private String kidsnoteBaseUrl = "https://www.kidsnote.com";
+
+    /** Naver MYBOX API base URL. */
+    private String naverMyboxBaseUrl = "https://mybox.naver.com";
+
+    /** Random pause between two collection sources, lower bound (ms). */
+    private long sourceDelayMinMs = 15_000L;
+
+    /** Random pause between two collection sources, upper bound (ms). */
+    private long sourceDelayMaxMs = 45_000L;
+
+    /** Random jitter before each image download, lower bound (ms). */
+    private long imageDelayMinMs = 500L;
+
+    /** Random jitter before each image download, upper bound (ms). */
+    private long imageDelayMaxMs = 1_500L;
+
+    /** Forced-cleanup age of unfinished photos (days, SPEC.md 5.3). */
+    private int stagingRetentionDays = 14;
+
+    /** Maximum retry attempts for a retryable delivery failure (SPEC.md 5.2). */
+    private int maxRetryCount = 10;
+
+    /** Whether the @Scheduled batch triggers are active (tests override to false). */
+    private boolean schedulingEnabled = true;
+
+    public Path getStagingDir() {
+        return stagingDir;
+    }
+
+    public void setStagingDir(Path stagingDir) {
+        this.stagingDir = stagingDir;
+    }
+
+    public Path getOutboxBaseDir() {
+        return outboxBaseDir;
+    }
+
+    public void setOutboxBaseDir(Path outboxBaseDir) {
+        this.outboxBaseDir = outboxBaseDir;
+    }
+
+    public String getKidsnoteBaseUrl() {
+        return kidsnoteBaseUrl;
+    }
+
+    public void setKidsnoteBaseUrl(String kidsnoteBaseUrl) {
+        this.kidsnoteBaseUrl = kidsnoteBaseUrl;
+    }
+
+    public String getNaverMyboxBaseUrl() {
+        return naverMyboxBaseUrl;
+    }
+
+    public void setNaverMyboxBaseUrl(String naverMyboxBaseUrl) {
+        this.naverMyboxBaseUrl = naverMyboxBaseUrl;
+    }
+
+    public long getSourceDelayMinMs() {
+        return sourceDelayMinMs;
+    }
+
+    public void setSourceDelayMinMs(long sourceDelayMinMs) {
+        this.sourceDelayMinMs = sourceDelayMinMs;
+    }
+
+    public long getSourceDelayMaxMs() {
+        return sourceDelayMaxMs;
+    }
+
+    public void setSourceDelayMaxMs(long sourceDelayMaxMs) {
+        this.sourceDelayMaxMs = sourceDelayMaxMs;
+    }
+
+    public long getImageDelayMinMs() {
+        return imageDelayMinMs;
+    }
+
+    public void setImageDelayMinMs(long imageDelayMinMs) {
+        this.imageDelayMinMs = imageDelayMinMs;
+    }
+
+    public long getImageDelayMaxMs() {
+        return imageDelayMaxMs;
+    }
+
+    public void setImageDelayMaxMs(long imageDelayMaxMs) {
+        this.imageDelayMaxMs = imageDelayMaxMs;
+    }
+
+    public int getStagingRetentionDays() {
+        return stagingRetentionDays;
+    }
+
+    public void setStagingRetentionDays(int stagingRetentionDays) {
+        this.stagingRetentionDays = stagingRetentionDays;
+    }
+
+    public int getMaxRetryCount() {
+        return maxRetryCount;
+    }
+
+    public void setMaxRetryCount(int maxRetryCount) {
+        this.maxRetryCount = maxRetryCount;
+    }
+
+    public boolean isSchedulingEnabled() {
+        return schedulingEnabled;
+    }
+
+    public void setSchedulingEnabled(boolean schedulingEnabled) {
+        this.schedulingEnabled = schedulingEnabled;
+    }
+
+    @Override
+    public String toString() {
+        return "BackupProperties[stagingDir=" + stagingDir + ", outboxBaseDir=" + outboxBaseDir
+                + ", kidsnoteBaseUrl=" + kidsnoteBaseUrl + ", naverMyboxBaseUrl=" + naverMyboxBaseUrl
+                + ", sourceDelayMs=[" + sourceDelayMinMs + "," + sourceDelayMaxMs + "]"
+                + ", imageDelayMs=[" + imageDelayMinMs + "," + imageDelayMaxMs + "]"
+                + ", stagingRetentionDays=" + stagingRetentionDays + ", maxRetryCount=" + maxRetryCount
+                + ", schedulingEnabled=" + schedulingEnabled + "]";
+    }
+}
