@@ -1,0 +1,20 @@
+# Example Caddyfile for HTTPS reverse proxy in front of kidsnote-backup.
+# Replace `backup.example.com` with your real domain (Caddy automatically
+# provisions and renews Let's Encrypt TLS certificates).
+#
+# In docker-compose.yml, kidsnote-backup binds only to 127.0.0.1:8080, so
+# Caddy running on the host forwards traffic safely over loopback while
+# terminating TLS (APP_SESSION_COOKIE_SECURE=true stays enabled by default).
+
+backup.example.com {
+    encode zstd gzip
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    reverse_proxy 127.0.0.1:8080
+}
