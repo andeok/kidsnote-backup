@@ -137,4 +137,31 @@ public class CollectedPhotoRepository {
         return jdbcTemplate.update(
                 "UPDATE collected_photos SET staging_path = NULL WHERE photo_id = ?", photoId);
     }
+
+    /**
+     * Owner-scoped count of photos collected since {@code since} (dashboard
+     * "recent photos", SPEC.md 6.2) — joined through {@code kidsnote_sources}
+     * so only the owner's own photos are ever counted (parameter binding only).
+     */
+    public long countByOwnerUserIdSince(long ownerUserId, Instant since) {
+        Objects.requireNonNull(since, "since must not be null");
+        Long count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM collected_photos p"
+                        + " JOIN kidsnote_sources s ON s.source_id = p.source_id"
+                        + " WHERE s.owner_user_id = ? AND p.created_at >= ?",
+                Long.class, ownerUserId, TimestampCodec.format(since));
+        return count == null ? 0 : count;
+    }
+
+    /** Staging file paths of all photos of one source (safe source deletion). */
+    public List<String> findStagingPathsBySourceId(long sourceId) {
+        return jdbcTemplate.queryForList(
+                "SELECT staging_path FROM collected_photos WHERE source_id = ? AND staging_path IS NOT NULL",
+                String.class, sourceId);
+    }
+
+    /** @return number of affected rows (FK-safe cascade for source deletion) */
+    public int deleteBySourceId(long sourceId) {
+        return jdbcTemplate.update("DELETE FROM collected_photos WHERE source_id = ?", sourceId);
+    }
 }

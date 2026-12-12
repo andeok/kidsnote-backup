@@ -1,0 +1,29 @@
+package com.kidsnote.backup.web.dto;
+
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
+
+/**
+ * Body of {@code POST /api/targets} and {@code PUT /api/targets/{id}}.
+ *
+ * <p>Channel-specific fields: {@code sftpSubDir} for {@code SFTP_OUTBOX},
+ * {@code naverPat} + {@code naverRootFolderId} for {@code NAVER_MYBOX}.</p>
+ *
+ * <p>SECURITY (AGENTS.md 1.1): the Naver PAT is a secret — it is masked in
+ * {@link #toString()} and only ever stored AES-256-GCM encrypted inside
+ * {@code encrypted_config_json}.</p>
+ */
+public record TargetRequest(
+        @NotBlank @Size(max = 100) String label,
+        @NotBlank String channelType,
+        @Size(max = 500) String sftpSubDir,
+        @Size(max = 2048) String naverPat,
+        @Size(max = 256) String naverRootFolderId) {
+
+    @Override
+    public String toString() {
+        return "TargetRequest[label=" + label + ", channelType=" + channelType + ", sftpSubDir=" + sftpSubDir
+                + ", naverPat=***, naverRootFolderId="
+                + (naverRootFolderId == null ? "null" : "***") + "]";
+    }
+}

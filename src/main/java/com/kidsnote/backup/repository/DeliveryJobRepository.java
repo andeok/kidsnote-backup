@@ -191,4 +191,30 @@ public class DeliveryJobRepository {
                 Long.class, photoId);
         return count == null ? 0 : count;
     }
+
+    /**
+     * Owner-scoped job count by status (dashboard job counters) — joined
+     * through {@code delivery_targets} so only the owner's own targets'
+     * jobs are counted.
+     */
+    public long countByOwnerUserIdAndStatus(long ownerUserId, DeliveryJobStatus status) {
+        Long count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM delivery_jobs j"
+                        + " JOIN delivery_targets t ON t.target_id = j.target_id"
+                        + " WHERE t.owner_user_id = ? AND j.status = ?",
+                Long.class, ownerUserId, status.dbValue());
+        return count == null ? 0 : count;
+    }
+
+    /** @return number of affected rows (FK-safe cascade for target deletion) */
+    public int deleteByTargetId(long targetId) {
+        return jdbcTemplate.update("DELETE FROM delivery_jobs WHERE target_id = ?", targetId);
+    }
+
+    /** @return number of affected rows (FK-safe cascade for source deletion, via the photos table) */
+    public int deleteBySourceId(long sourceId) {
+        return jdbcTemplate.update(
+                "DELETE FROM delivery_jobs WHERE photo_id IN (SELECT photo_id FROM collected_photos WHERE source_id = ?)",
+                sourceId);
+    }
 }

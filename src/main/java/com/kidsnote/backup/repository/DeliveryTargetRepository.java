@@ -122,4 +122,39 @@ public class DeliveryTargetRepository {
     public int deleteById(long targetId) {
         return jdbcTemplate.update("DELETE FROM delivery_targets WHERE target_id = ?", targetId);
     }
+
+    /** @return number of affected rows */
+    public int updateLabel(long targetId, String label) {
+        return jdbcTemplate.update(
+                "UPDATE delivery_targets SET label = ? WHERE target_id = ?", label, targetId);
+    }
+
+    /**
+     * Atomic config + label update with reactivation in ONE statement (L-1):
+     * a refreshed token/path immediately brings an {@code AUTH_FAILED} /
+     * {@code QUOTA_FULL} target back to {@code ACTIVE}.
+     *
+     * @return number of affected rows (1 on success, 0 when the target does not exist)
+     */
+    public int updateConfigLabelAndActivate(long targetId, String encryptedConfigJson, String label) {
+        return jdbcTemplate.update(
+                "UPDATE delivery_targets SET encrypted_config_json = ?, status = 'ACTIVE', label = ?"
+                        + " WHERE target_id = ?",
+                encryptedConfigJson, label, targetId);
+    }
+
+    /** Owner-scoped count (dashboard). */
+    public long countByOwnerUserId(long ownerUserId) {
+        Long count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM delivery_targets WHERE owner_user_id = ?", Long.class, ownerUserId);
+        return count == null ? 0 : count;
+    }
+
+    /** Owner-scoped status count (dashboard warning banners, SPEC.md 6.2). */
+    public long countByOwnerUserIdAndStatus(long ownerUserId, TargetStatus status) {
+        Long count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM delivery_targets WHERE owner_user_id = ? AND status = ?",
+                Long.class, ownerUserId, status.dbValue());
+        return count == null ? 0 : count;
+    }
 }

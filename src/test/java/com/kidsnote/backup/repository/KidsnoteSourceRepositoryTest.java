@@ -96,4 +96,21 @@ class KidsnoteSourceRepositoryTest extends RepositoryTestSupport {
         assertTrue(kidsnoteSourceRepository.findById(source.sourceId()).isEmpty());
         assertEquals(0, kidsnoteSourceRepository.deleteById(source.sourceId()), "second delete affects 0 rows");
     }
+
+    @Test
+    void updateStatusIfNotExpiredRefusesToLeaveExpiredAtomically() {
+        // H-1: the conditional UPDATE must never transition a source OUT of EXPIRED,
+        // which also closes the TOCTOU race against batch threads marking EXPIRED.
+        User alice = insertUser("alice");
+        KidsnoteSource source = insertSource(alice.userId(), SourceStatus.ACTIVE);
+
+        assertEquals(1, kidsnoteSourceRepository.updateStatusIfNotExpired(source.sourceId(), SourceStatus.PAUSED));
+        assertEquals(SourceStatus.PAUSED, kidsnoteSourceRepository.findById(source.sourceId()).orElseThrow().status());
+
+        kidsnoteSourceRepository.updateStatus(source.sourceId(), SourceStatus.EXPIRED);
+        assertEquals(0, kidsnoteSourceRepository.updateStatusIfNotExpired(source.sourceId(), SourceStatus.ACTIVE));
+        assertEquals(0, kidsnoteSourceRepository.updateStatusIfNotExpired(source.sourceId(), SourceStatus.PAUSED));
+        assertEquals(0, kidsnoteSourceRepository.updateStatusIfNotExpired(999_999L, SourceStatus.ACTIVE));
+        assertEquals(SourceStatus.EXPIRED, kidsnoteSourceRepository.findById(source.sourceId()).orElseThrow().status());
+    }
 }

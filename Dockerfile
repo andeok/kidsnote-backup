@@ -40,9 +40,17 @@ WORKDIR /app
 # --chmod=0444: world-readable, so the container can run as any non-root
 # user: UID:GID (e.g. the host user via compose `user:`) and still read the jar.
 COPY --from=build --chown=app:app --chmod=0444 /build/target/app.jar /app/app.jar
+# Healthcheck probe script (see the MEMORY NOTE inside it): pure-bash /dev/tcp
+# HTTP probe, ~2MB peak RSS — no curl install, no second JVM on the 1GB VM.
+# --chmod=0555: world-executable for any runtime uid/gid.
+COPY --chmod=0555 docker/healthcheck.sh /app/healthcheck.sh
 
 USER app
 EXPOSE 8080
+
+# Exec form (no shell), so no shell/compose $ interpolation is involved.
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 --start-period=30s \
+    CMD ["/app/healthcheck.sh"]
 
 # $JAVA_OPTS is intentionally word-split so operators can override the heap
 # flags via `docker run -e JAVA_OPTS=...`; exec replaces sh so java becomes

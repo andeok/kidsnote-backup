@@ -116,6 +116,24 @@ public class KidsnoteSourceRepository {
                 "UPDATE kidsnote_sources SET status = ? WHERE source_id = ?", status.dbValue(), sourceId);
     }
 
+    /**
+     * Conditional status update that can NEVER transition a source OUT of
+     * {@code EXPIRED} (H-1): the WHERE clause requires the current status to
+     * be different from {@code EXPIRED}, so a source in {@code EXPIRED} can
+     * only leave that state through {@code updateEncryptedSessionAndActivate}
+     * (i.e. /reauth). Because the check and the update are one atomic
+     * statement, this also closes the TOCTOU race against the batch threads
+     * that mark sources {@code EXPIRED}.
+     *
+     * @return 1 when the row was updated; 0 when the source does not exist OR
+     *         is currently {@code EXPIRED}
+     */
+    public int updateStatusIfNotExpired(long sourceId, SourceStatus status) {
+        return jdbcTemplate.update(
+                "UPDATE kidsnote_sources SET status = ? WHERE source_id = ? AND status <> 'EXPIRED'",
+                status.dbValue(), sourceId);
+    }
+
     /** @return number of affected rows */
     public int updateLastCheckedAt(long sourceId, Instant checkedAt) {
         Objects.requireNonNull(checkedAt, "checkedAt must not be null");
@@ -127,5 +145,28 @@ public class KidsnoteSourceRepository {
     /** @return number of affected rows (1 on success, 0 when the source does not exist) */
     public int deleteById(long sourceId) {
         return jdbcTemplate.update("DELETE FROM kidsnote_sources WHERE source_id = ?", sourceId);
+    }
+
+    /** Owner-scoped count (dashboard, IDOR-safe parameter binding). */
+    public long countByOwnerUserId(long ownerUserId) {
+        Long count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM kidsnote_sources WHERE owner_user_id = ?", Long.class, ownerUserId);
+        return count == null ? 0 : count;
+    }
+
+    /** Owner-scoped status count (dashboard warning banners, SPEC.md 6.2). */
+    public long countByOwnerUserIdAndStatus(long ownerUserId, SourceStatus status) {
+        Long count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM kidsnote_sources WHERE owner_user_id = ? AND status = ?",
+                Long.class, ownerUserId, status.dbValue());
+        return count == null ? 0 : count;
+    }
+
+    /** Latest {@code last_checked_at} across the owner's sources (dashboard), null when never checked. */
+    public Optional<Instant> findMaxLastCheckedAtByOwnerUserId(long ownerUserId) {
+        String value = jdbcTemplate.queryForObject(
+                "SELECT MAX(last_checked_at) FROM kidsnote_sources WHERE owner_user_id = ? AND last_checked_at IS NOT NULL",
+                String.class, ownerUserId);
+        return Optional.ofNullable(TimestampCodec.parse(value));
     }
 }

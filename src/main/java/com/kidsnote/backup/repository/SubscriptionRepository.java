@@ -55,4 +55,28 @@ public class SubscriptionRepository {
         return jdbcTemplate.update(
                 "DELETE FROM subscriptions WHERE source_id = ? AND target_id = ?", sourceId, targetId);
     }
+
+    /**
+     * Subscriptions where BOTH the source and the target belong to the given
+     * owner (dashboard / list API, IDOR-safe: parameter binding only).
+     */
+    public List<Subscription> findByOwnerUserId(long ownerUserId) {
+        return jdbcTemplate.query(
+                "SELECT s.source_id, s.target_id, s.enabled FROM subscriptions s"
+                        + " JOIN kidsnote_sources src ON src.source_id = s.source_id"
+                        + " JOIN delivery_targets t ON t.target_id = s.target_id"
+                        + " WHERE src.owner_user_id = ? AND t.owner_user_id = ?"
+                        + " ORDER BY s.source_id, s.target_id",
+                ROW_MAPPER, ownerUserId, ownerUserId);
+    }
+
+    /** @return number of affected rows (FK-safe cascade for source deletion) */
+    public int deleteBySourceId(long sourceId) {
+        return jdbcTemplate.update("DELETE FROM subscriptions WHERE source_id = ?", sourceId);
+    }
+
+    /** @return number of affected rows (FK-safe cascade for target deletion) */
+    public int deleteByTargetId(long targetId) {
+        return jdbcTemplate.update("DELETE FROM subscriptions WHERE target_id = ?", targetId);
+    }
 }

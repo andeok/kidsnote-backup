@@ -6,7 +6,45 @@ spring:
       # schema.sql is executed by SqliteSchemaInitializer (idempotent, IF NOT EXISTS)
       mode: never
 
+server:
+  port: 8080
+  # 1GB RAM VM (AGENTS.md 1.3): cap the Tomcat worker pool so the JVM heap
+  # (-Xmx384m) plus threads stay well inside the container mem_limit.
+  tomcat:
+    threads:
+      max: 20
+  # Behind the Caddy/Nginx HTTPS reverse proxy on the host.
+  forward-headers-strategy: framework
+  servlet:
+    session:
+      cookie:
+        # Session cookie is server-side only; the CSRF cookie (XSRF-TOKEN) is
+        # issued separately by the SPA CSRF repository (HttpOnly=false).
+        # The app is only served through the HTTPS-terminating reverse proxy,
+        # so the session cookie is always Secure (the framework forward-headers
+        # strategy does not propagate Secure to Tomcat's own session cookie).
+        http-only: true
+        same-site: lax
+        secure: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        # Only the health probe is exposed; the security filter chain additionally
+        # denyAll()s every other /actuator/** endpoint.
+        include: health
+  endpoint:
+    health:
+      show-details: never
+
 app:
+  bootstrap-admin:
+    # Optional ONE-TIME initial ADMIN seed. Both values must be provided via
+    # env (APP_BOOTSTRAP_ADMIN_USERNAME / APP_BOOTSTRAP_ADMIN_PASSWORD) and the
+    # users table must be empty, otherwise nothing happens. No hardcoded default.
+    username: ${APP_BOOTSTRAP_ADMIN_USERNAME:}
+    password: ${APP_BOOTSTRAP_ADMIN_PASSWORD:}
   sqlite:
     # SQLite database file path (":memory:" is also supported).
     # Parent directories are created automatically for file databases.

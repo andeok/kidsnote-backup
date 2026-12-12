@@ -2,7 +2,12 @@ package com.kidsnote.backup.service;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+
+import jakarta.annotation.PreDestroy;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -14,6 +19,11 @@ import org.springframework.stereotype.Service;
  * sequentially, at 15:00 / 15:30 / 18:00 KST on weekdays. An
  * {@link AtomicBoolean} prevents overlapping runs (e.g. a manual trigger
  * racing a scheduled one).
+ *
+ * <p>H-5: the manual admin trigger ({@link #triggerManualRunAsync()}) never runs
+ * the batch on the Tomcat request thread — it only grabs the {@code running}
+ * lock and hands the work to a single daemon background thread, so the HTTP
+ * call returns immediately (202) and a reverse-proxy 504 cannot happen.</p>
  */
 @Service
 public class BackupBatchService {
@@ -21,6 +31,13 @@ public class BackupBatchService {
     private static final Logger log = LoggerFactory.getLogger(BackupBatchService.class);
 
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicReference<BatchRunSummary> lastSummary = new AtomicReference<>(null);
+
+    private final ExecutorService manualExecutor = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "kidsnote-manual-batch");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private final KidsnoteCollectionService collectionService;
     private final PhotoDeliveryService deliveryService;
@@ -60,7 +77,8 @@ public class BackupBatchService {
     /**
      * Runs one full batch (collect -> deliver -> cleanup). Concurrent calls
      * are collapsed: only the first caller executes, the others get an
-     * {@code executed=false} summary immediately.
+     * {@code executed=false} summary immediately. Synchronous — used by the
+     * scheduled triggers (Phase 3 compatible).
      */
     public BatchRunSummary runBatch() {
         Instant now = clock.instant();
@@ -69,14 +87,60 @@ public class BackupBatchService {
             return BatchRunSummary.skipped(now);
         }
         try {
-            Instant startedAt = clock.instant();
-            CollectionSummary collection = collectionService.collectActiveSources();
-            DeliverySummary delivery = deliveryService.deliverDueJobs();
-            CleanupSummary cleanup = cleanupService.cleanup();
-            Instant finishedAt = clock.instant();
-            return new BatchRunSummary(true, startedAt, finishedAt, collection, delivery, cleanup);
+            BatchRunSummary summary = doRunBatch();
+            lastSummary.set(summary);
+            return summary;
         } finally {
             running.set(false);
         }
+    }
+
+    /**
+     * Asynchronous manual trigger (H-5): atomically grabs the {@code running}
+     * lock and, when successful, executes the batch on a single background
+     * thread while the caller returns immediately.
+     *
+     * @return {@code true} when the batch was started; {@code false} when a
+     *         batch is already running (caller should answer 409)
+     */
+    public boolean triggerManualRunAsync() {
+        if (!running.compareAndSet(false, true)) {
+            return false;
+        }
+        manualExecutor.submit(() -> {
+            try {
+                lastSummary.set(doRunBatch());
+            } catch (RuntimeException e) {
+                // Never leak exception details (they can embed channel error content):
+                // class name only, same pattern as the batch services.
+                log.error("Manual batch run failed ({})", e.getClass().getSimpleName());
+            } finally {
+                running.set(false);
+            }
+        });
+        return true;
+    }
+
+    /** Current batch state for {@code GET /api/admin/batch/status}. */
+    public BatchStatus status() {
+        return new BatchStatus(running.get(), lastSummary.get());
+    }
+
+    @PreDestroy
+    void shutdownExecutor() {
+        manualExecutor.shutdownNow();
+    }
+
+    private BatchRunSummary doRunBatch() {
+        Instant startedAt = clock.instant();
+        CollectionSummary collection = collectionService.collectActiveSources();
+        DeliverySummary delivery = deliveryService.deliverDueJobs();
+        CleanupSummary cleanup = cleanupService.cleanup();
+        Instant finishedAt = clock.instant();
+        return new BatchRunSummary(true, startedAt, finishedAt, collection, delivery, cleanup);
+    }
+
+    /** Snapshot for the admin status endpoint. */
+    public record BatchStatus(boolean running, BatchRunSummary lastSummary) {
     }
 }

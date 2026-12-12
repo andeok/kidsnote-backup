@@ -40,11 +40,27 @@ services:
       # app.backup.staging-dir / app.backup.outbox-base-dir from these).
       APP_STAGING_DIR: /app/staging
       APP_OUTBOX_DIR: /app/outbox
+      # Optional one-time ADMIN seed (H-4): values come from the host .env and are
+      # passed through to the container; both blank = seeding disabled.
+      APP_BOOTSTRAP_ADMIN_USERNAME: ${APP_BOOTSTRAP_ADMIN_USERNAME:-}
+      APP_BOOTSTRAP_ADMIN_PASSWORD: ${APP_BOOTSTRAP_ADMIN_PASSWORD:-}
       TZ: Asia/Seoul
     volumes:
       - ./data:/app/data
       - ./staging:/app/staging
       - ./outbox:/app/outbox
+    # Healthcheck against the actuator probe. The image ships
+    # docker/healthcheck.sh (copied by the Dockerfile): a PURE-BASH /dev/tcp
+    # HTTP probe with ~2MB peak RSS. MEMORY NOTE (1GB VM): we deliberately do
+    # NOT install curl and do NOT spawn a second JVM for the check — a fresh
+    # java process peaks at 50-100+ MB, far above the container mem_limit.
+    # Exec form (no shell), so no compose $ interpolation is involved.
+    healthcheck:
+      test: ["CMD", "/app/healthcheck.sh"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     # Cap container logs to protect the small VM disk.
     logging:
       driver: json-file
