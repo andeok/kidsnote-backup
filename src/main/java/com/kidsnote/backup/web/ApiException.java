@@ -46,4 +46,8 @@ public class ApiException extends RuntimeException {
     public static ApiException conflict(String code, String message) {
         return new ApiException(HttpStatus.CONFLICT, code, message);
     }
+
+    public static ApiException badGateway(String code, String message) {
+        return new ApiException(HttpStatus.BAD_GATEWAY, code, message);
+    }
 }

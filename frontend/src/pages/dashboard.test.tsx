@@ -33,6 +33,7 @@ function stubDashboard(dash: DashboardResponse, targets: TargetResponse[]) {
   return stubFetch((url) => {
     if (url === '/api/dashboard') return jsonReply(dash);
     if (url === '/api/targets') return jsonReply(targets);
+    if (url === '/api/me/alert-webhook') return jsonReply({ configured: false, provider: null });
     return { status: 404, body: { code: 'NOT_FOUND', message: 'nf' } };
   });
 }

@@ -11,6 +11,7 @@ import java.util.concurrent.ThreadLocalRandom;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -73,7 +74,10 @@ public class KidsnoteCollectionService {
     private final TransactionTemplate transactionTemplate;
     private final Clock clock;
     private final Path stagingDir;
+    /** Nullable: legacy constructor (kept for existing tests) delegates with null = no alerts. */
+    private final WebhookAlertService webhookAlertService;
 
+    /** Legacy constructor kept for the existing unit tests — no alert webhook (no-op). */
     public KidsnoteCollectionService(
             KidsnoteSourceRepository sourceRepository,
             DeliveryTargetRepository targetRepository,
@@ -86,6 +90,24 @@ public class KidsnoteCollectionService {
             Sleeper sleeper,
             PlatformTransactionManager transactionManager,
             Clock clock) {
+        this(sourceRepository, targetRepository, photoRepository, jobRepository, kidsnoteApiClient, cryptoService,
+                exifNormalizer, properties, sleeper, transactionManager, clock, null);
+    }
+
+    @Autowired
+    public KidsnoteCollectionService(
+            KidsnoteSourceRepository sourceRepository,
+            DeliveryTargetRepository targetRepository,
+            CollectedPhotoRepository photoRepository,
+            DeliveryJobRepository jobRepository,
+            KidsnoteApiClient kidsnoteApiClient,
+            CryptoService cryptoService,
+            ExifNormalizer exifNormalizer,
+            BackupProperties properties,
+            Sleeper sleeper,
+            PlatformTransactionManager transactionManager,
+            Clock clock,
+            WebhookAlertService webhookAlertService) {
         this.sourceRepository = sourceRepository;
         this.targetRepository = targetRepository;
         this.photoRepository = photoRepository;
@@ -98,6 +120,7 @@ public class KidsnoteCollectionService {
         this.transactionTemplate = new TransactionTemplate(transactionManager);
         this.clock = clock;
         this.stagingDir = properties.getStagingDir().toAbsolutePath().normalize();
+        this.webhookAlertService = webhookAlertService;
     }
 
     public CollectionSummary collectActiveSources() {
@@ -130,6 +153,10 @@ public class KidsnoteCollectionService {
                 sourceRepository.updateLastCheckedAt(source.sourceId(), clock.instant());
                 sourcesExpired++;
                 log.warn("Kidsnote source {} session expired; marked EXPIRED (isolated)", source.sourceId());
+                // Best-effort messenger alert (fully isolated inside the service).
+                if (webhookAlertService != null) {
+                    webhookAlertService.notifySourceExpired(source.ownerUserId(), source.label());
+                }
             } catch (BatchInterruptedException e) {
                 throw e;
             } catch (RuntimeException e) {

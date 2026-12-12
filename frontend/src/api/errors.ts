@@ -35,6 +35,9 @@ const CODE_MESSAGES: Record<string, string> = {
   INVALID_OUTBOX_SUBDIR: 'Outbox 하위 경로가 올바르지 않습니다. (예: pixel1)',
   INVALID_FIELD: '입력값에 허용되지 않는 문자가 있습니다.',
   BATCH_ALREADY_RUNNING: '이미 백업 배치가 실행 중입니다.',
+  INVALID_WEBHOOK_URL: '웹훅 URL이 올바르지 않거나 허용되지 않습니다. https 주소인지 확인해 주세요.',
+  ALERT_WEBHOOK_NOT_CONFIGURED: '알림 웹훅이 설정되어 있지 않습니다. 먼저 웹훅 URL을 저장해 주세요.',
+  ALERT_WEBHOOK_FAILED: '알림 발송에 실패했습니다. 웹훅 URL과 메신저 설정을 확인해 주세요.',
 };
 
 const FALLBACK = '일시적인 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.';

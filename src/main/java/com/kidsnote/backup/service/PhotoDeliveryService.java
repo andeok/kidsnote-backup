@@ -13,6 +13,7 @@ import java.util.Set;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import com.kidsnote.backup.channel.DeliveryChannelHandler;
@@ -67,7 +68,10 @@ public class PhotoDeliveryService {
     private final CryptoService cryptoService;
     private final BackupProperties properties;
     private final Clock clock;
+    /** Nullable: legacy constructor (kept for existing tests) delegates with null = no alerts. */
+    private final WebhookAlertService webhookAlertService;
 
+    /** Legacy constructor kept for the existing unit tests — no alert webhook (no-op). */
     public PhotoDeliveryService(
             DeliveryJobRepository jobRepository,
             CollectedPhotoRepository photoRepository,
@@ -76,6 +80,19 @@ public class PhotoDeliveryService {
             CryptoService cryptoService,
             BackupProperties properties,
             Clock clock) {
+        this(jobRepository, photoRepository, targetRepository, registry, cryptoService, properties, clock, null);
+    }
+
+    @Autowired
+    public PhotoDeliveryService(
+            DeliveryJobRepository jobRepository,
+            CollectedPhotoRepository photoRepository,
+            DeliveryTargetRepository targetRepository,
+            DeliveryChannelRegistry registry,
+            CryptoService cryptoService,
+            BackupProperties properties,
+            Clock clock,
+            WebhookAlertService webhookAlertService) {
         this.jobRepository = jobRepository;
         this.photoRepository = photoRepository;
         this.targetRepository = targetRepository;
@@ -83,6 +100,7 @@ public class PhotoDeliveryService {
         this.cryptoService = cryptoService;
         this.properties = properties;
         this.clock = clock;
+        this.webhookAlertService = webhookAlertService;
     }
 
     public DeliverySummary deliverDueJobs() {
@@ -155,6 +173,7 @@ public class PhotoDeliveryService {
                 targetRepository.updateStatus(target.targetId(), TargetStatus.AUTH_FAILED);
                 jobRepository.recordDeferredError(job.jobId(), "Delivery target config is unreadable", now);
                 log.warn("Target {} config unreadable; AUTH_FAILED, deferred job stays PENDING", target.targetId());
+                notifyTargetFailed(target, TargetStatus.AUTH_FAILED);
                 return true;
             }
 
@@ -179,6 +198,7 @@ public class PhotoDeliveryService {
                         jobRepository.recordDeferredError(job.jobId(), safeError, now);
                         log.warn("Target {} AUTH_FAILED; deferring its jobs and short-circuiting the batch",
                                 target.targetId());
+                        notifyTargetFailed(target, TargetStatus.AUTH_FAILED);
                         return true;
                     }
                     case QUOTA_FULL -> {
@@ -186,6 +206,7 @@ public class PhotoDeliveryService {
                         jobRepository.recordDeferredError(job.jobId(), safeError, now);
                         log.warn("Target {} QUOTA_FULL; deferring its jobs and short-circuiting the batch",
                                 target.targetId());
+                        notifyTargetFailed(target, TargetStatus.QUOTA_FULL);
                         return true;
                     }
                     default -> {
@@ -212,6 +233,14 @@ public class PhotoDeliveryService {
                 jobRepository.markRetryableFailure(job.jobId(), nextRetryAt(now, job.retryCount()), safeError, now);
             }
             return false;
+        }
+    }
+
+    /** Best-effort messenger alert on AUTH_FAILED / QUOTA_FULL transitions (fully isolated). */
+    private void notifyTargetFailed(DeliveryTarget target, TargetStatus status) {
+        if (webhookAlertService != null) {
+            webhookAlertService.notifyTargetFailed(
+                    target.ownerUserId(), target.label(), target.channelType().name(), status);
         }
     }
 

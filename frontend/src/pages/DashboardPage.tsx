@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import { api } from '../api/client';
 import { koreanMessageForError } from '../api/errors';
 import type { DashboardResponse, TargetResponse } from '../api/types';
+import { AlertWebhookCard } from '../components/AlertWebhookCard';
 import { formatKst } from '../components/format';
 import { ErrorBanner, Skeleton, Spinner, StatusBadge } from '../components/ui';
 
@@ -175,6 +176,8 @@ export function DashboardPage() {
           ))
         )}
       </section>
+
+      <AlertWebhookCard />
     </div>
   );
 }

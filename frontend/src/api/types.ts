@@ -152,6 +152,21 @@ export interface ApiErrorResponse {
   message: string;
 }
 
+/** Messenger provider auto-detected from the webhook URL (backend AlertProvider). */
+export type AlertProvider = 'DISCORD' | 'SLACK' | 'TELEGRAM' | 'GENERIC';
+
+/** GET/PUT /api/me/alert-webhook — never carries the webhook URL itself. */
+export interface AlertWebhookStatusResponse {
+  configured: boolean;
+  provider: AlertProvider | null;
+}
+
+/** POST /api/me/alert-webhook/test. */
+export interface AlertWebhookTestResponse {
+  status: string;
+  provider: AlertProvider | null;
+}
+
 /**
  * AGENTS.md 1.1 zero-credential notice — MUST be displayed on every kidsnote
  * 연동 / 재인증 form.
