@@ -1,0 +1,159 @@
+/**
+ * TypeScript mirrors of the backend DTOs (com.kidsnote.backup.web.dto).
+ * Field names must match the JSON contract exactly.
+ */
+
+export type UserRole = 'ADMIN' | 'USER';
+
+export interface MeResponse {
+  userId: number;
+  username: string;
+  role: UserRole;
+  hasAlertWebhook: boolean;
+}
+
+export interface AccountResponse {
+  userId: number;
+  username: string;
+  role: UserRole;
+}
+
+export interface CsrfTokenResponse {
+  headerName: string;
+  parameterName: string;
+  token: string;
+}
+
+export interface LoginRequest {
+  username: string;
+  password: string;
+}
+
+export interface SignupRequest {
+  username: string;
+  password: string;
+  inviteCode: string;
+}
+
+export interface DashboardResponse {
+  expiredSourcesCount: number;
+  authFailedTargetsCount: number;
+  quotaFullTargetsCount: number;
+  sourcesCount: number;
+  targetsCount: number;
+  recentPhotosCount: number;
+  lastCheckedAt: string | null;
+  pendingJobs: number;
+  successJobs: number;
+  failedJobs: number;
+  expiredJobs: number;
+}
+
+export type SourceStatus = 'ACTIVE' | 'EXPIRED' | 'PAUSED';
+
+export interface SourceResponse {
+  sourceId: number;
+  label: string;
+  status: SourceStatus;
+  lastCheckedAt: string | null;
+  createdAt: string | null;
+}
+
+export interface SourceCreateRequest {
+  label: string;
+  kidsnoteUsername: string;
+  kidsnotePassword: string;
+}
+
+export interface SourceReauthRequest {
+  kidsnoteUsername: string;
+  kidsnotePassword: string;
+}
+
+export interface SourceStatusRequest {
+  status: 'ACTIVE' | 'PAUSED';
+}
+
+export type ChannelType = 'SFTP_OUTBOX' | 'NAVER_MYBOX' | 'GOOGLE_DRIVE' | 'TELEGRAM';
+
+export type TargetStatus = 'ACTIVE' | 'AUTH_FAILED' | 'QUOTA_FULL' | 'PAUSED';
+
+export interface TargetRequest {
+  label: string;
+  channelType: ChannelType;
+  sftpSubDir?: string | null;
+  naverPat?: string | null;
+  naverRootFolderId?: string | null;
+}
+
+export interface TargetResponse {
+  targetId: number;
+  label: string;
+  channelType: ChannelType;
+  status: TargetStatus;
+  createdAt: string | null;
+  outboxSubDir: string | null;
+  hasPat: boolean;
+}
+
+export interface SubscriptionResponse {
+  sourceId: number;
+  targetId: number;
+  enabled: boolean;
+}
+
+export interface SubscriptionUpsertRequest {
+  sourceId: number;
+  targetId: number;
+  enabled: boolean;
+}
+
+export interface InviteCodeCreateRequest {
+  expiresInHours?: number;
+}
+
+export interface InviteCodeCreatedResponse {
+  code: string;
+  expiresAt: string | null;
+  createdAt: string | null;
+}
+
+export interface InviteCodeResponse {
+  codeMasked: string;
+  used: boolean;
+  usedBy: number | null;
+  expiresAt: string | null;
+  createdAt: string | null;
+  expired: boolean;
+}
+
+export interface BatchTriggerResponse {
+  status: string;
+}
+
+export interface BatchRunResponse {
+  executed: boolean;
+  startedAt: string | null;
+  finishedAt: string | null;
+  collection: { sourcesVisited: number; photosCollected: number; sourcesExpired: number };
+  delivery: { processed: number; succeeded: number; failed: number; skippedShortCircuited: number };
+  cleanup: { stagingFilesDeleted: number; photosForceExpired: number };
+}
+
+export interface BatchStatusResponse {
+  running: boolean;
+  lastSummary: BatchRunResponse | null;
+}
+
+/** Uniform error body of every /api/** failure. */
+export interface ApiErrorResponse {
+  code: string;
+  message: string;
+}
+
+/**
+ * AGENTS.md 1.1 zero-credential notice — MUST be displayed on every kidsnote
+ * 연동 / 재인증 form.
+ */
+export const ZERO_CREDENTIAL_NOTICE =
+  '입력하신 키즈노트 계정은 세션 발급에만 1회 사용되며 서버에 저장되지 않습니다';

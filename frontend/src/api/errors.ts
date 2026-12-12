@@ -1,0 +1,52 @@
+import type { ApiErrorResponse } from './types';
+
+/**
+ * Maps the backend ApiErrorResponse.code values to friendly Korean messages.
+ * Codes must match com.kidsnote.backup.web.* exactly.
+ */
+const CODE_MESSAGES: Record<string, string> = {
+  AUTH_FAILED: '아이디 또는 비밀번호가 올바르지 않습니다.',
+  UNAUTHORIZED: '로그인이 필요합니다. 다시 로그인해 주세요.',
+  FORBIDDEN: '접근 권한이 없습니다.',
+  CSRF_REJECTED: '보안 토큰이 만료되었습니다. 페이지를 새로고침한 뒤 다시 시도해 주세요.',
+  VALIDATION_FAILED: '입력값을 다시 확인해 주세요.',
+  MALFORMED_BODY: '요청 형식이 올바르지 않습니다.',
+  TYPE_MISMATCH: '요청 형식이 올바르지 않습니다.',
+  METHOD_NOT_ALLOWED: '지원하지 않는 요청 방식입니다.',
+  NOT_FOUND: '요청한 항목을 찾을 수 없습니다.',
+  INTERNAL_ERROR: '일시적인 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.',
+  INVITE_CODE_UNAVAILABLE: '사용할 수 없거나 만료된 초대 코드입니다.',
+  USERNAME_TAKEN: '이미 사용 중인 아이디입니다. 다른 아이디를 입력해 주세요.',
+  SOURCE_NOT_FOUND: '키즈노트 연동 정보를 찾을 수 없습니다.',
+  SOURCE_NOT_OWNED: '해당 연동에 접근할 권한이 없습니다.',
+  SOURCE_EXPIRED: '키즈노트 세션이 만료되었습니다. 재인증이 필요합니다.',
+  INVALID_STATUS: '허용되지 않는 상태 변경입니다.',
+  KIDSNOTE_AUTH_FAILED: '키즈노트 계정 로그인에 실패했습니다. 아이디와 비밀번호를 확인해 주세요.',
+  KIDSNOTE_UNAVAILABLE: '키즈노트 서버에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.',
+  TARGET_NOT_FOUND: '백업 채널을 찾을 수 없습니다.',
+  TARGET_NOT_OWNED: '해당 채널에 접근할 권한이 없습니다.',
+  UNSUPPORTED_CHANNEL: '지원하지 않는 백업 채널입니다.',
+  CHANNEL_TYPE_MISMATCH: '채널 유형이 일치하지 않습니다. 다시 선택해 주세요.',
+  PAT_REQUIRED: '네이버 MYBOX PAT를 입력해 주세요.',
+  ROOT_FOLDER_REQUIRED: '네이버 MYBOX 루트 폴더 ID를 입력해 주세요.',
+  OUTBOX_SUBDIR_REQUIRED: 'Outbox 하위 경로를 입력해 주세요.',
+  INVALID_OUTBOX_SUBDIR: 'Outbox 하위 경로가 올바르지 않습니다. (예: pixel1)',
+  INVALID_FIELD: '입력값에 허용되지 않는 문자가 있습니다.',
+  BATCH_ALREADY_RUNNING: '이미 백업 배치가 실행 중입니다.',
+};
+
+const FALLBACK = '일시적인 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.';
+
+export function koreanMessageForCode(code: string | null | undefined): string {
+  if (code && CODE_MESSAGES[code]) return CODE_MESSAGES[code];
+  return FALLBACK;
+}
+
+export function koreanMessageForError(error: unknown): string {
+  if (error && typeof error === 'object' && 'code' in error) {
+    const code = (error as ApiErrorResponse).code;
+    if (typeof code === 'string') return koreanMessageForCode(code);
+  }
+  if (error instanceof Error && error.message) return error.message;
+  return FALLBACK;
+}

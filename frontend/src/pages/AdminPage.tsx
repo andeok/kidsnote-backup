@@ -1,0 +1,313 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+
+import { api, ApiError } from '../api/client';
+import { koreanMessageForError } from '../api/errors';
+import type { BatchStatusResponse, InviteCodeCreatedResponse } from '../api/types';
+import { formatKst } from '../components/format';
+import {
+  buttonPrimary,
+  buttonSecondary,
+  ErrorBanner,
+  Field,
+  InfoBanner,
+  inputClass,
+} from '../components/ui';
+
+const PRESET_HOURS = [
+  { label: '24시간', hours: 24 },
+  { label: '72시간', hours: 72 },
+  { label: '7일', hours: 168 },
+];
+
+const POLL_INTERVAL_MS = 2500;
+
+/** One-click copy with a textarea + execCommand fallback. */
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fall through to the legacy path
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export function AdminPage() {
+  const [issued, setIssued] = useState<InviteCodeCreatedResponse[]>([]);
+  const [customHours, setCustomHours] = useState('72');
+  const [issuing, setIssuing] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const [batchStatus, setBatchStatus] = useState<BatchStatusResponse | null>(null);
+  const [batchLoading, setBatchLoading] = useState(true);
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [triggering, setTriggering] = useState(false);
+
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // M-3: unmount guard + generation counter so no setState fires after unmount
+  // and a stale poll callback can never touch state.
+  const mountedRef = useRef(true);
+  const pollGeneration = useRef(0);
+
+  const loadStatus = useCallback(async () => {
+    const status = await api.get<BatchStatusResponse>('/api/admin/batch/status');
+    if (mountedRef.current) {
+      setBatchStatus(status);
+      setBatchRunning(status.running);
+    }
+    return status;
+  }, []);
+
+  const stopPolling = useCallback(() => {
+    pollGeneration.current += 1; // invalidate any in-flight poll callback
+    if (pollRef.current !== null) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+  }, []);
+
+  const startPolling = useCallback(() => {
+    stopPolling();
+    const generation = pollGeneration.current;
+    pollRef.current = setInterval(() => {
+      if (!mountedRef.current || generation !== pollGeneration.current) return;
+      void (async () => {
+        try {
+          const status = await api.get<BatchStatusResponse>('/api/admin/batch/status');
+          if (!mountedRef.current || generation !== pollGeneration.current) return;
+          setBatchStatus(status);
+          setBatchRunning(status.running);
+          if (!status.running) {
+            // Batch finished — stop polling and show the last summary.
+            stopPolling();
+          }
+        } catch (err) {
+          // Polling error (401/403/5xx/network): stop polling and surface the error.
+          if (!mountedRef.current || generation !== pollGeneration.current) return;
+          stopPolling();
+          setBatchRunning(false);
+          setNotice('');
+          setError(koreanMessageForError(err));
+        }
+      })();
+    }, POLL_INTERVAL_MS);
+  }, [stopPolling]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    setBatchLoading(true);
+    loadStatus()
+      .catch((err) => {
+        if (mountedRef.current) setError(koreanMessageForError(err));
+      })
+      .finally(() => {
+        if (mountedRef.current) setBatchLoading(false);
+      });
+    // Cleanup the polling timer on unmount and block late setState calls.
+    return () => {
+      mountedRef.current = false;
+      stopPolling();
+    };
+  }, [loadStatus, stopPolling]);
+
+  const issueInviteCode = async (hours: number) => {
+    setError('');
+    setNotice('');
+    setCopied(false);
+    setIssuing(true);
+    try {
+      const created = await api.post<InviteCodeCreatedResponse>('/api/admin/invite-codes', {
+        expiresInHours: hours,
+      });
+      setIssued((list) => [created, ...list]);
+      setNotice('초대 코드가 발급되었습니다.');
+    } catch (err) {
+      setError(koreanMessageForError(err));
+    } finally {
+      setIssuing(false);
+    }
+  };
+
+  const onCustomSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const hours = Number(customHours);
+    if (!Number.isInteger(hours) || hours < 1 || hours > 720) {
+      setError('유효 시간은 1~720시간입니다. 다시 입력해 주세요.');
+      return;
+    }
+    void issueInviteCode(hours);
+  };
+
+  const onCopy = async (code: string) => {
+    const ok = await copyToClipboard(code);
+    setCopied(ok);
+    setNotice(ok ? '초대 코드가 클립보드에 복사되었습니다.' : '복사에 실패했습니다. 코드를 직접 선택해 복사해 주세요.');
+  };
+
+  const onTriggerBatch = async () => {
+    setError('');
+    setNotice('');
+    setTriggering(true);
+    try {
+      await api.post<{ status: string }>('/api/admin/batch/run');
+      if (!mountedRef.current) return;
+      setNotice('백업 배치가 시작되었습니다 (202 Accepted). 완료되면 결과가 표시됩니다.');
+      setBatchRunning(true);
+      startPolling();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiError && err.code === 'BATCH_ALREADY_RUNNING') {
+        setNotice('이미 백업 배치가 실행 중입니다 (409). 상태를 폴링합니다.');
+        setBatchRunning(true);
+        startPolling();
+      } else {
+        setError(koreanMessageForError(err));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setTriggering(false);
+        void loadStatus().catch(() => {});
+      }
+    }
+  };
+
+  const summary = batchStatus?.lastSummary ?? null;
+
+  return (
+    <div className="flex flex-col gap-4">
+      <h1 className="text-xl font-bold text-slate-900">관리자 페이지</h1>
+
+      {error && <ErrorBanner message={error} onDismiss={() => setError('')} />}
+      {notice && <InfoBanner message={notice} />}
+
+      <section aria-label="초대 코드 발급" className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4">
+        <h2 className="text-base font-bold text-slate-900">초대 코드 발급</h2>
+        <div className="flex flex-wrap gap-2">
+          {PRESET_HOURS.map((preset) => (
+            <button
+              key={preset.hours}
+              type="button"
+              className={buttonSecondary}
+              disabled={issuing}
+              onClick={() => void issueInviteCode(preset.hours)}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+        <form onSubmit={onCustomSubmit} className="flex items-end gap-2" aria-label="초대 코드 직접 발급 폼">
+          <div className="flex-1">
+            <Field label="직접 입력 (1~720시간)" htmlFor="invite-hours">
+              <input
+                id="invite-hours"
+                className={inputClass}
+                type="number"
+                min={1}
+                max={720}
+                value={customHours}
+                onChange={(e) => setCustomHours(e.target.value)}
+                required
+              />
+            </Field>
+          </div>
+          <button type="submit" className={buttonPrimary} disabled={issuing}>
+            {issuing ? '발급 중…' : '발급'}
+          </button>
+        </form>
+
+        {issued.length > 0 && (
+          <div className="flex flex-col gap-2" aria-label="이번 세션에 발급한 초대 코드">
+            <h3 className="text-sm font-semibold text-slate-700">이번 세션 발급 내역</h3>
+            {issued.map((item, idx) => (
+              <div key={`${item.code}-${idx}`} className="flex items-center gap-2 rounded-lg bg-slate-50 p-2">
+                <code className="min-w-0 flex-1 truncate text-sm font-semibold text-slate-900">{item.code}</code>
+                <span className="shrink-0 text-xs text-slate-500">만료: {formatKst(item.expiresAt)}</span>
+                <button
+                  type="button"
+                  className="min-h-11 shrink-0 rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-700 hover:bg-slate-100"
+                  onClick={() => void onCopy(item.code)}
+                >
+                  복사
+                </button>
+              </div>
+            ))}
+            {copied && <InfoBanner tone="green" message="클립보드에 복사되었습니다." />}
+          </div>
+        )}
+      </section>
+
+      <section aria-label="수동 배치 실행" className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-base font-bold text-slate-900">수동 배치 실행</h2>
+          {batchLoading ? (
+            <span className="text-sm text-slate-500">상태 확인 중…</span>
+          ) : (
+            <span
+              role="status"
+              className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                batchRunning ? 'bg-amber-100 text-amber-800' : 'bg-green-100 text-green-800'
+              }`}
+            >
+              {batchRunning ? '실행 중' : '대기 중'}
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          className={buttonPrimary}
+          disabled={triggering || batchLoading}
+          onClick={() => void onTriggerBatch()}
+        >
+          {triggering ? '실행 요청 중…' : '지금 백업 실행'}
+        </button>
+
+        {batchRunning && (
+          <p className="flex items-center gap-2 text-sm text-amber-700" role="status">
+            <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-amber-300 border-t-amber-600" />
+            배치가 실행 중입니다. 완료되면 자동으로 결과가 표시됩니다…
+          </p>
+        )}
+
+        {summary && (
+          <div aria-label="마지막 배치 실행 요약" className="flex flex-col gap-2 rounded-lg bg-slate-50 p-3 text-sm">
+            <p className="font-semibold text-slate-800">
+              마지막 실행 결과 ({formatKst(summary.startedAt)} ~ {formatKst(summary.finishedAt)})
+            </p>
+            <ul className="list-disc space-y-1 pl-5 text-slate-700">
+              <li>
+                수집: 연동 {summary.collection.sourcesVisited}개 방문, 사진 {summary.collection.photosCollected}장
+                수집, 세션 만료 {summary.collection.sourcesExpired}개
+              </li>
+              <li>
+                전송: 처리 {summary.delivery.processed}건, 성공 {summary.delivery.succeeded}건, 실패{' '}
+                {summary.delivery.failed}건, 단락차단 {summary.delivery.skippedShortCircuited}건
+              </li>
+              <li>
+                정리: 스테이징 파일 {summary.cleanup.stagingFilesDeleted}개 삭제, 강제 만료{' '}
+                {summary.cleanup.photosForceExpired}건
+              </li>
+            </ul>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

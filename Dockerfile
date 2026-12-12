@@ -4,6 +4,22 @@
 # Target: 1GB RAM VM (SPEC.md section 2). Both stages are published for
 # ARM64 and AMD64, so the same Dockerfile works on ARM cloud VMs and x86 hosts.
 
+# ---------- Frontend build stage: Node 22 (BUILD-TIME ONLY) ----------
+# The React SPA is built here and only its static output (dist/) crosses into
+# the Maven stage. The final runtime image never contains Node.js (AGENTS.md
+# 1.3 / SPEC.md section 2 lightweight rule).
+# glibc (bookworm-slim), NOT alpine/musl: package-lock.json was generated on
+# glibc, and the native binaries of @tailwindcss/oxide / @rolldown/binding are
+# glibc-linked — on musl `npm ci && npm run build` would fail to load them.
+FROM node:22-bookworm-slim AS frontend-build
+WORKDIR /frontend
+# Install dependencies first so the (small) source layer is the only thing
+# that changes on code edits. package-lock.json is required for `npm ci`.
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
+
 # ---------- Build stage: JDK 25 + Maven ----------
 FROM maven:3.9-eclipse-temurin-25 AS build
 WORKDIR /build
@@ -12,6 +28,9 @@ WORKDIR /build
 COPY pom.xml .
 RUN mvn -B -ntp dependency:go-offline
 COPY src ./src
+# SPA build output: pom.xml <resources> maps frontend/dist -> classpath:/static,
+# so `mvn package` bundles the SPA into app.jar as static resources.
+COPY --from=frontend-build /frontend/dist ./frontend/dist
 RUN mvn -B -ntp package -DskipTests
 
 # ---------- Runtime stage: lightweight JRE 25 ----------

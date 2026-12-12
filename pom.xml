@@ -91,6 +91,21 @@
     <build>
         <!-- Fixed JAR name so the Dockerfile can copy a single deterministic path. -->
         <finalName>app</finalName>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+            </resource>
+            <!-- Phase 5 SPA: the Vite build output (frontend/dist, produced by
+                 "npm run build" inside frontend/) is packaged as
+                 classpath:/static/** so the JRE-only runtime image serves the
+                 React app without Node.js. The directory is absent on a fresh
+                 clone until the frontend is built; Maven simply skips it then.
+                 Never commit src/main/resources/static - keep it clean. -->
+            <resource>
+                <directory>frontend/dist</directory>
+                <targetPath>static</targetPath>
+            </resource>
+        </resources>
         <plugins>
             <plugin>
                 <groupId>org.springframework.boot</groupId>

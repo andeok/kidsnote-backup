@@ -1,0 +1,335 @@
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+
+import { api } from '../api/client';
+import { koreanMessageForError } from '../api/errors';
+import {
+  ZERO_CREDENTIAL_NOTICE,
+  type SourceResponse,
+  type SourceStatus,
+} from '../api/types';
+import { formatKst } from '../components/format';
+import {
+  buttonPrimary,
+  buttonSecondary,
+  ConfirmButton,
+  ErrorBanner,
+  Field,
+  InfoBanner,
+  inputClass,
+  Modal,
+  Skeleton,
+  Spinner,
+  StatusBadge,
+} from '../components/ui';
+
+export function SourcesPage() {
+  const [sources, setSources] = useState<SourceResponse[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  // New-source form state. The password lives here only until submit and is
+  // wiped immediately afterwards (AGENTS.md 1.1 frontend hygiene).
+  const [label, setLabel] = useState('');
+  const [kidsnoteUsername, setKidsnoteUsername] = useState('');
+  const [kidsnotePassword, setKidsnotePassword] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [busyId, setBusyId] = useState<number | null>(null);
+  const [reauthTarget, setReauthTarget] = useState<SourceResponse | null>(null);
+
+  const load = useCallback(async () => {
+    const list = await api.get<SourceResponse[]>('/api/sources');
+    setSources(list);
+  }, []);
+
+  useEffect(() => {
+    setLoading(true);
+    load()
+      .catch((err) => setError(koreanMessageForError(err)))
+      .finally(() => setLoading(false));
+  }, [load]);
+
+  const onCreate = async (e: FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    setSubmitting(true);
+    try {
+      await api.post<SourceResponse>('/api/sources', {
+        label: label.trim(),
+        kidsnoteUsername: kidsnoteUsername.trim(),
+        kidsnotePassword,
+      });
+      setNotice('키즈노트 연동이 추가되었습니다.');
+      setLabel('');
+      setKidsnoteUsername('');
+      await load();
+    } catch (err) {
+      setError(koreanMessageForError(err));
+    } finally {
+      // Always wipe the password from state right after the submit attempt,
+      // success or failure (AGENTS.md zero-credential frontend hygiene).
+      setKidsnotePassword('');
+      setSubmitting(false);
+    }
+  };
+
+  const onToggleStatus = async (source: SourceResponse) => {
+    const next: SourceStatus = source.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE';
+    setBusyId(source.sourceId);
+    setError('');
+    try {
+      await api.patch<SourceResponse>(`/api/sources/${source.sourceId}/status`, { status: next });
+      await load();
+    } catch (err) {
+      setError(koreanMessageForError(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const onDelete = async (source: SourceResponse) => {
+    setBusyId(source.sourceId);
+    setError('');
+    try {
+      await api.delete<void>(`/api/sources/${source.sourceId}`);
+      await load();
+    } catch (err) {
+      setError(koreanMessageForError(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      <h1 className="text-xl font-bold text-slate-900">키즈노트 연동 관리</h1>
+
+      <p
+        role="note"
+        className="rounded-lg border border-brand-200 bg-brand-50 px-4 py-3 text-sm font-medium text-brand-800"
+      >
+        {ZERO_CREDENTIAL_NOTICE}
+      </p>
+
+      {error && <ErrorBanner message={error} onDismiss={() => setError('')} />}
+      {notice && <InfoBanner message={notice} />}
+
+      <form
+        onSubmit={onCreate}
+        aria-label="새 키즈노트 연동 추가 폼"
+        className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4"
+      >
+        <h2 className="text-base font-bold text-slate-900">새 연동 추가</h2>
+        <Field label="연동 이름" htmlFor="source-label">
+          <input
+            id="source-label"
+            className={inputClass}
+            type="text"
+            placeholder="예: 우리 아이"
+            value={label}
+            onChange={(e) => setLabel(e.target.value)}
+            required
+          />
+        </Field>
+        <Field label="키즈노트 아이디" htmlFor="source-username">
+          <input
+            id="source-username"
+            className={inputClass}
+            type="text"
+            autoComplete="off"
+            value={kidsnoteUsername}
+            onChange={(e) => setKidsnoteUsername(e.target.value)}
+            required
+          />
+        </Field>
+        <Field label="키즈노트 비밀번호" htmlFor="source-password" hint={ZERO_CREDENTIAL_NOTICE}>
+          <input
+            id="source-password"
+            className={inputClass}
+            type="password"
+            autoComplete="off"
+            value={kidsnotePassword}
+            onChange={(e) => setKidsnotePassword(e.target.value)}
+            required
+          />
+        </Field>
+        <button type="submit" className={buttonPrimary} disabled={submitting}>
+          {submitting ? '연동 중…' : '연동 추가'}
+        </button>
+      </form>
+
+      <section aria-label="연동 목록" className="flex flex-col gap-3">
+        <h2 className="text-base font-bold text-slate-900">내 연동 목록</h2>
+        {loading ? (
+          <>
+            <Spinner />
+            <Skeleton className="h-24 w-full" />
+          </>
+        ) : sources.length === 0 ? (
+          <p className="rounded-xl border border-dashed border-slate-300 bg-white p-4 text-sm text-slate-500">
+            아직 연동된 키즈노트 계정이 없습니다. 위 폼에서 연동을 추가하세요.
+          </p>
+        ) : (
+          sources.map((source) => (
+            <div
+              key={source.sourceId}
+              className="flex flex-col gap-2 rounded-xl border border-slate-200 bg-white p-4"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <p className="truncate font-semibold text-slate-900">{source.label}</p>
+                <StatusBadge status={source.status} />
+              </div>
+              <p className="text-xs text-slate-500">마지막 확인: {formatKst(source.lastCheckedAt)}</p>
+              <div className="flex flex-wrap gap-2">
+                {source.status === 'EXPIRED' ? (
+                  <>
+                    <button
+                      type="button"
+                      className="min-h-11 rounded-lg bg-slate-200 px-4 py-2 text-sm font-semibold text-slate-400"
+                      disabled
+                      aria-disabled="true"
+                      title="세션이 만료되어 상태를 변경할 수 없습니다"
+                    >
+                      일시정지/재개 불가
+                    </button>
+                    <button
+                      type="button"
+                      className="min-h-11 rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                      disabled={busyId === source.sourceId}
+                      onClick={() => setReauthTarget(source)}
+                    >
+                      재인증 필요
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className={buttonSecondary}
+                    disabled={busyId === source.sourceId}
+                    onClick={() => void onToggleStatus(source)}
+                  >
+                    {source.status === 'ACTIVE' ? '일시정지' : '재개'}
+                  </button>
+                )}
+                <ConfirmButton
+                  label="삭제"
+                  disabled={busyId === source.sourceId}
+                  onConfirm={() => void onDelete(source)}
+                />
+              </div>
+            </div>
+          ))
+        )}
+      </section>
+
+      {reauthTarget && (
+        <ReauthModal
+          source={reauthTarget}
+          onClose={() => setReauthTarget(null)}
+          onSuccess={async () => {
+            setReauthTarget(null);
+            setNotice('세션이 재발급되었습니다.');
+            await load();
+          }}
+          onError={(message) => setError(message)}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Reauth modal — same zero-credential notice, password wiped after submit. */
+function ReauthModal({
+  source,
+  onClose,
+  onSuccess,
+  onError,
+}: {
+  source: SourceResponse;
+  onClose: () => void;
+  onSuccess: () => void | Promise<void>;
+  onError: (message: string) => void;
+}) {
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  // Wipe the password when the modal closes / unmounts as well.
+  useEffect(() => {
+    return () => setPassword('');
+  }, []);
+
+  const onSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setSubmitting(true);
+    try {
+      await api.post<SourceResponse>(`/api/sources/${source.sourceId}/reauth`, {
+        kidsnoteUsername: username.trim(),
+        kidsnotePassword: password,
+      });
+      await onSuccess();
+    } catch (err) {
+      const message = koreanMessageForError(err);
+      setError(message);
+      onError(message);
+    } finally {
+      // Always wipe the password from state immediately — success or failure.
+      setPassword('');
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Modal title={`재인증 — ${source.label}`} onClose={onClose}>
+      <p
+        role="note"
+        className="mb-3 rounded-lg border border-brand-200 bg-brand-50 px-3 py-2 text-xs font-medium text-brand-800"
+      >
+        {ZERO_CREDENTIAL_NOTICE}
+      </p>
+      <form onSubmit={onSubmit} className="flex flex-col gap-3" aria-label="재인증 폼">
+        {error && <ErrorBanner message={error} onDismiss={() => setError('')} />}
+        <Field label="키즈노트 아이디" htmlFor="reauth-username">
+          <input
+            id="reauth-username"
+            className={inputClass}
+            type="text"
+            autoComplete="off"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            required
+          />
+        </Field>
+        <Field label="키즈노트 비밀번호" htmlFor="reauth-password">
+          <input
+            id="reauth-password"
+            className={inputClass}
+            type="password"
+            autoComplete="off"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            required
+          />
+        </Field>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            className={buttonSecondary + ' flex-1'}
+            onClick={() => {
+              setPassword('');
+              onClose();
+            }}
+          >
+            취소
+          </button>
+          <button type="submit" className={buttonPrimary + ' flex-1'} disabled={submitting}>
+            {submitting ? '재인증 중…' : '재인증'}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}

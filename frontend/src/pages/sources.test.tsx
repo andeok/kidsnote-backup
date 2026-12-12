@@ -1,0 +1,214 @@
+import { describe, expect, it } from 'vitest';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+
+import { SourcesPage } from './SourcesPage';
+import { ZERO_CREDENTIAL_NOTICE, type SourceResponse } from '../api/types';
+import {
+  errorReply,
+  jsonReply,
+  renderWithProviders,
+  setXsrfCookie,
+  stubFetch,
+} from '../test/testUtils';
+
+const EXPIRED_SOURCE: SourceResponse = {
+  sourceId: 1,
+  label: '우리 아이',
+  status: 'EXPIRED',
+  lastCheckedAt: '2026-12-11T07:00:00Z',
+  createdAt: '2026-12-01T00:00:00Z',
+};
+
+const ACTIVE_SOURCE: SourceResponse = {
+  sourceId: 2,
+  label: '두번째 아이',
+  status: 'ACTIVE',
+  lastCheckedAt: null,
+  createdAt: '2026-12-02T00:00:00Z',
+};
+
+describe('SourcesPage', () => {
+  it('always shows the zero-credential notice and renders status badges', async () => {
+    stubFetch((url) => {
+      if (url === '/api/sources' && !url.includes('reauth')) return jsonReply([EXPIRED_SOURCE, ACTIVE_SOURCE]);
+      return jsonReply({});
+    });
+    renderWithProviders(<SourcesPage />);
+    await screen.findByText('세션 만료');
+    expect(screen.getAllByText(ZERO_CREDENTIAL_NOTICE).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('세션 만료')).toBeInTheDocument();
+    expect(screen.getByText('정상')).toBeInTheDocument();
+    expect(screen.getByText('우리 아이')).toBeInTheDocument();
+  });
+
+  it('disables the status toggle for EXPIRED and offers the red reauth button', async () => {
+    stubFetch((url) => {
+      if (url === '/api/sources') return jsonReply([EXPIRED_SOURCE]);
+      return jsonReply({});
+    });
+    renderWithProviders(<SourcesPage />);
+    const toggle = await screen.findByRole('button', { name: '일시정지/재개 불가' });
+    expect(toggle).toBeDisabled();
+    expect(screen.getByRole('button', { name: '재인증 필요' })).toBeEnabled();
+  });
+
+  it('toggles ACTIVE -> PAUSED via PATCH /api/sources/{id}/status', async () => {
+    setXsrfCookie('tok');
+    const fetchMock = stubFetch((url, init) => {
+      if (url === '/api/sources' && init.method === 'GET') return jsonReply([ACTIVE_SOURCE]);
+      if (url === '/api/sources/2/status' && init.method === 'PATCH') {
+        return jsonReply({ ...ACTIVE_SOURCE, status: 'PAUSED' });
+      }
+      if (url === '/api/sources' && init.method === undefined) return jsonReply([{ ...ACTIVE_SOURCE, status: 'PAUSED' }]);
+      return jsonReply({});
+    });
+    renderWithProviders(<SourcesPage />);
+    const toggle = await screen.findByRole('button', { name: '일시정지' });
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(
+        ([url, init]) => url === '/api/sources/2/status' && (init as RequestInit).method === 'PATCH',
+      );
+      expect(call).toBeDefined();
+      expect((call![1] as RequestInit).body).toBe(JSON.stringify({ status: 'PAUSED' }));
+      expect(((call![1] as RequestInit).headers as Record<string, string>)['X-XSRF-TOKEN']).toBe('tok');
+    });
+    expect(await screen.findByText('일시정지')).toBeInTheDocument();
+  });
+
+  it('submits a new source, wipes the password immediately, and shows a notice', async () => {
+    setXsrfCookie('tok');
+    const fetchMock = stubFetch((url, init) => {
+      if (url === '/api/sources' && (init.method === 'GET' || init.method === undefined)) return jsonReply([]);
+      if (url === '/api/sources' && init.method === 'POST') {
+        return jsonReply({ sourceId: 3, label: '새 아이', status: 'ACTIVE', lastCheckedAt: null, createdAt: null }, 201);
+      }
+      return jsonReply({});
+    });
+    renderWithProviders(<SourcesPage />);
+    await screen.findByLabelText('새 키즈노트 연동 추가 폼');
+
+    fireEvent.change(screen.getByLabelText('연동 이름'), { target: { value: '새 아이' } });
+    fireEvent.change(screen.getByLabelText('키즈노트 아이디'), { target: { value: 'kids-id' } });
+    const pwInput = screen.getByLabelText('키즈노트 비밀번호') as HTMLInputElement;
+    expect(pwInput).toHaveAttribute('type', 'password');
+    expect(pwInput).toHaveAttribute('autocomplete', 'off');
+    fireEvent.change(pwInput, { target: { value: 'super-secret' } });
+    fireEvent.click(screen.getByRole('button', { name: '연동 추가' }));
+
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => url === '/api/sources')).toBe(true));
+    const postCall = fetchMock.mock.calls.find(
+      ([url, init]) => url === '/api/sources' && (init as RequestInit).method === 'POST',
+    )!;
+    expect(JSON.parse((postCall[1] as RequestInit).body as string)).toEqual({
+      label: '새 아이',
+      kidsnoteUsername: 'kids-id',
+      kidsnotePassword: 'super-secret',
+    });
+    // password state wiped right after submit
+    await waitFor(() => expect(pwInput.value).toBe(''));
+    expect(await screen.findByText('키즈노트 연동이 추가되었습니다.')).toBeInTheDocument();
+  });
+
+  it('shows the mapped Korean error and still wipes the password on failure', async () => {
+    setXsrfCookie('tok');
+    stubFetch((url, init) => {
+      if (url === '/api/sources' && (init.method === 'GET' || init.method === undefined)) return jsonReply([]);
+      if (url === '/api/sources' && init.method === 'POST') return errorReply('KIDSNOTE_AUTH_FAILED', 401);
+      return jsonReply({});
+    });
+    renderWithProviders(<SourcesPage />);
+    await screen.findByLabelText('새 키즈노트 연동 추가 폼');
+    fireEvent.change(screen.getByLabelText('연동 이름'), { target: { value: 'x' } });
+    fireEvent.change(screen.getByLabelText('키즈노트 아이디'), { target: { value: 'kids-id' } });
+    const pwInput = screen.getByLabelText('키즈노트 비밀번호') as HTMLInputElement;
+    fireEvent.change(pwInput, { target: { value: 'bad-secret' } });
+    fireEvent.click(screen.getByRole('button', { name: '연동 추가' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      '키즈노트 계정 로그인에 실패했습니다. 아이디와 비밀번호를 확인해 주세요.',
+    );
+    await waitFor(() => expect(pwInput.value).toBe(''));
+  });
+
+  it('reauthenticates an EXPIRED source through the modal (notice + password wipe)', async () => {
+    setXsrfCookie('tok');
+    const fetchMock = stubFetch((url, init) => {
+      if (url === '/api/sources' && (init.method === 'GET' || init.method === undefined)) return jsonReply([EXPIRED_SOURCE]);
+      if (url === '/api/sources/1/reauth' && init.method === 'POST') {
+        return jsonReply({ ...EXPIRED_SOURCE, status: 'ACTIVE' });
+      }
+      return jsonReply({});
+    });
+    renderWithProviders(<SourcesPage />);
+    fireEvent.click(await screen.findByRole('button', { name: '재인증 필요' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent(ZERO_CREDENTIAL_NOTICE);
+    const pw = within(dialog).getByLabelText('키즈노트 비밀번호') as HTMLInputElement;
+    expect(pw).toHaveAttribute('type', 'password');
+    expect(pw).toHaveAttribute('autocomplete', 'off');
+    fireEvent.change(within(dialog).getByLabelText('키즈노트 아이디'), { target: { value: 'kids-id' } });
+    fireEvent.change(pw, { target: { value: 'new-secret' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '재인증' }));
+
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(([url]) => url === '/api/sources/1/reauth');
+      expect(call).toBeDefined();
+      expect(JSON.parse((call![1] as RequestInit).body as string)).toEqual({
+        kidsnoteUsername: 'kids-id',
+        kidsnotePassword: 'new-secret',
+      });
+    });
+    // modal closed after success
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(await screen.findByText('세션이 재발급되었습니다.')).toBeInTheDocument();
+    // reopening the reauth form starts with a wiped password field
+    fireEvent.click(screen.getByRole('button', { name: '재인증 필요' }));
+    const dialog2 = await screen.findByRole('dialog');
+    expect((within(dialog2).getByLabelText('키즈노트 비밀번호') as HTMLInputElement).value).toBe('');
+  });
+
+  it('wipes the reauth password immediately even when the reauth request fails (502)', async () => {
+    setXsrfCookie('tok');
+    stubFetch((url, init) => {
+      if (url === '/api/sources' && (init.method === 'GET' || init.method === undefined)) return jsonReply([EXPIRED_SOURCE]);
+      if (url === '/api/sources/1/reauth' && init.method === 'POST') return errorReply('KIDSNOTE_UNAVAILABLE', 502);
+      return jsonReply({});
+    });
+    renderWithProviders(<SourcesPage />);
+    fireEvent.click(await screen.findByRole('button', { name: '재인증 필요' }));
+    const dialog = await screen.findByRole('dialog');
+    const pw = within(dialog).getByLabelText('키즈노트 비밀번호') as HTMLInputElement;
+    fireEvent.change(within(dialog).getByLabelText('키즈노트 아이디'), { target: { value: 'kids-id' } });
+    fireEvent.change(pw, { target: { value: 'secret-pw' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '재인증' }));
+
+    // error surfaced with the mapped Korean message...
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      '키즈노트 서버에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.',
+    );
+    // ...and the password field is wiped immediately (finally), modal still open
+    await waitFor(() => expect(pw.value).toBe(''));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('deletes a source after the two-step confirmation', async () => {
+    setXsrfCookie('tok');
+    const fetchMock = stubFetch((url, init) => {
+      if (url === '/api/sources' && (init.method === 'GET' || init.method === undefined)) return jsonReply([ACTIVE_SOURCE]);
+      if (url === '/api/sources/2' && init.method === 'DELETE') return { status: 204 };
+      return jsonReply([]);
+    });
+    renderWithProviders(<SourcesPage />);
+    fireEvent.click(await screen.findByRole('button', { name: '삭제' }));
+    // second step: the armed confirm button
+    fireEvent.click(screen.getByRole('button', { name: /정말 삭제할까요/ }));
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(
+        ([url, init]) => url === '/api/sources/2' && (init as RequestInit).method === 'DELETE',
+      );
+      expect(call).toBeDefined();
+    });
+  });
+});

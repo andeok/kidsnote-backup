@@ -33,26 +33,38 @@ public class BackupBatchService {
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicReference<BatchRunSummary> lastSummary = new AtomicReference<>(null);
 
-    private final ExecutorService manualExecutor = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "kidsnote-manual-batch");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private final ExecutorService manualExecutor;
 
     private final KidsnoteCollectionService collectionService;
     private final PhotoDeliveryService deliveryService;
     private final StagingCleanupService cleanupService;
     private final Clock clock;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public BackupBatchService(
             KidsnoteCollectionService collectionService,
             PhotoDeliveryService deliveryService,
             StagingCleanupService cleanupService,
             Clock clock) {
+        this(collectionService, deliveryService, cleanupService, clock, Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "kidsnote-manual-batch");
+            thread.setDaemon(true);
+            return thread;
+        }));
+    }
+
+    /** Test-visible constructor: lets tests inject an executor that rejects submissions. */
+    BackupBatchService(
+            KidsnoteCollectionService collectionService,
+            PhotoDeliveryService deliveryService,
+            StagingCleanupService cleanupService,
+            Clock clock,
+            ExecutorService manualExecutor) {
         this.collectionService = collectionService;
         this.deliveryService = deliveryService;
         this.cleanupService = cleanupService;
         this.clock = clock;
+        this.manualExecutor = manualExecutor;
     }
 
     /** SPEC.md 5.1: weekdays 15:00 and 18:00 KST. */
@@ -107,17 +119,25 @@ public class BackupBatchService {
         if (!running.compareAndSet(false, true)) {
             return false;
         }
-        manualExecutor.submit(() -> {
-            try {
-                lastSummary.set(doRunBatch());
-            } catch (RuntimeException e) {
-                // Never leak exception details (they can embed channel error content):
-                // class name only, same pattern as the batch services.
-                log.error("Manual batch run failed ({})", e.getClass().getSimpleName());
-            } finally {
-                running.set(false);
-            }
-        });
+        try {
+            manualExecutor.submit(() -> {
+                try {
+                    lastSummary.set(doRunBatch());
+                } catch (RuntimeException e) {
+                    // Never leak exception details (they can embed channel error content):
+                    // class name only, same pattern as the batch services.
+                    log.error("Manual batch run failed ({})", e.getClass().getSimpleName());
+                } finally {
+                    running.set(false);
+                }
+            });
+        } catch (RuntimeException e) {
+            // e.g. RejectedExecutionException when the executor is already shut
+            // down: release the running lock again so GET /api/admin/batch/status
+            // does not report a phantom "running" batch, then rethrow.
+            running.set(false);
+            throw e;
+        }
         return true;
     }
 

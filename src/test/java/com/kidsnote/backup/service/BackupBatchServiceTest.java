@@ -141,4 +141,39 @@ class BackupBatchServiceTest extends ServiceTestSupport {
         assertTrue(first.get().executed(), "the first batch completes normally");
         assertEquals(1, first.get().collection().photosCollected());
     }
+
+    /**
+     * Phase 5 hardening: when {@code manualExecutor.submit(...)} throws
+     * (e.g. {@link java.util.concurrent.RejectedExecutionException} after the
+     * executor was shut down), {@code triggerManualRunAsync()} must release the
+     * {@code running} lock again before rethrowing, so
+     * {@code GET /api/admin/batch/status} never reports a phantom running batch.
+     */
+    @Test
+    void triggerManualRunAsyncRestoresRunningFlagWhenExecutorRejectsSubmission() {
+        FakeKidsnoteApiClient fake = new FakeKidsnoteApiClient();
+        KidsnoteCollectionService collection = new KidsnoteCollectionService(
+                sourceRepository, targetRepository, photoRepository, jobRepository,
+                fake, cryptoService, new ExifNormalizer(properties), properties, new RecordingSleeper(),
+                transactionManager(), clock);
+        DeliveryChannelRegistry registry = new DeliveryChannelRegistry(
+                List.of(new SftpOutboxHandler(properties, new tools.jackson.databind.ObjectMapper())));
+        PhotoDeliveryService delivery = new PhotoDeliveryService(
+                jobRepository, photoRepository, targetRepository, registry, cryptoService, properties, clock);
+        StagingCleanupService cleanup = new StagingCleanupService(photoRepository, jobRepository, properties, clock);
+
+        // A shut-down executor rejects every submission with RejectedExecutionException.
+        java.util.concurrent.ExecutorService rejecting = java.util.concurrent.Executors.newSingleThreadExecutor();
+        rejecting.shutdownNow();
+
+        BackupBatchService batch = new BackupBatchService(collection, delivery, cleanup, clock, rejecting);
+        assertFalse(batch.status().running(), "must start idle");
+
+        org.junit.jupiter.api.Assertions.assertThrows(
+                java.util.concurrent.RejectedExecutionException.class,
+                batch::triggerManualRunAsync,
+                "the rejection must be rethrown to the caller (-> 500/409 handling upstream)");
+        assertFalse(batch.status().running(), "running lock must be released again after the rejection");
+        assertNull(batch.status().lastSummary());
+    }
 }

@@ -36,3 +36,9 @@ application-local.properties
 # Runtime staging / outbox working directories
 staging/
 outbox/
+
+# Phase 5 frontend (React SPA) local build artifacts — never commit these;
+# frontend/dist is packaged into the jar at build time (pom.xml <resources>)
+# and src/main/resources/static must stay clean.
+frontend/node_modules/
+frontend/dist/

@@ -20,12 +20,14 @@ server:
       cookie:
         # Session cookie is server-side only; the CSRF cookie (XSRF-TOKEN) is
         # issued separately by the SPA CSRF repository (HttpOnly=false).
-        # The app is only served through the HTTPS-terminating reverse proxy,
-        # so the session cookie is always Secure (the framework forward-headers
-        # strategy does not propagate Secure to Tomcat's own session cookie).
+        # The app is served through the HTTPS-terminating reverse proxy, so the
+        # session cookie is Secure by default in production (the framework
+        # forward-headers strategy does not propagate Secure to Tomcat's own
+        # session cookie). For LOCAL plain-HTTP development only, override with
+        # APP_SESSION_COOKIE_SECURE=false (see .env.example) — never in prod.
         http-only: true
         same-site: lax
-        secure: true
+        secure: ${APP_SESSION_COOKIE_SECURE:true}
 
 management:
   endpoints:
