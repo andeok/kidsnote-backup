@@ -83,7 +83,13 @@ public final class MiscResponses {
             DeliveryCounters delivery,
             CleanupCounters cleanup) {
 
-        public record CollectionCounters(int sourcesVisited, int photosCollected, int sourcesExpired) {
+        public record CollectionCounters(int sourcesVisited, int photosCollected, int sourcesExpired,
+                int sourcesFailed) {
+
+            /** Legacy 3-arg constructor: no failures recorded ({@code sourcesFailed = 0}). */
+            public CollectionCounters(int sourcesVisited, int photosCollected, int sourcesExpired) {
+                this(sourcesVisited, photosCollected, sourcesExpired, 0);
+            }
         }
 
         public record DeliveryCounters(int processed, int succeeded, int failed, int skippedShortCircuited) {

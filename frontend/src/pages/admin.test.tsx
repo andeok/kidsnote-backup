@@ -175,13 +175,12 @@ describe('AdminPage', () => {
     expect(fetchMock.mock.calls.length).toBe(before);
   });
 
-  it('triggers a manual batch (202), polls while running, then shows the last summary', async () => {
+  it('triggers a manual batch (202), shows inline card feedback, polls while running, then shows the last summary', async () => {
     vi.useFakeTimers();
     setXsrfCookie('tok');
     const fetchMock = stubAdmin({
       statusSequence: [
         { running: false, lastSummary: null }, // mount
-        { running: true, lastSummary: null }, // after trigger
         { running: true, lastSummary: null }, // poll 1
         { running: false, lastSummary: SUMMARY }, // poll 2 -> finished
       ],
@@ -192,7 +191,12 @@ describe('AdminPage', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '지금 백업 실행' }));
     await act(async () => {});
-    expect(screen.getByText(/백업 배치가 시작되었습니다/)).toBeInTheDocument();
+    // top-of-page notice (compat) + inline feedback inside the batch card
+    expect(screen.getByText(/백업 배치가 시작되었습니다 \(202 Accepted\)/)).toBeInTheDocument();
+    const card = screen.getByLabelText('수동 배치 실행');
+    expect(
+      within(card).getByText('백업 배치가 시작되었습니다. 진행 상태를 확인하는 중입니다…'),
+    ).toBeInTheDocument();
     expect(screen.getByText('실행 중')).toBeInTheDocument();
     const runCall = fetchMock.mock.calls.find(
       ([url, init]) => url === '/api/admin/batch/run' && (init as RequestInit).method === 'POST',
@@ -203,13 +207,19 @@ describe('AdminPage', () => {
       await vi.advanceTimersByTimeAsync(2500);
     });
     expect(screen.getByText('실행 중')).toBeInTheDocument();
+    expect(
+      within(card).getByText('백업 배치가 시작되었습니다. 진행 상태를 확인하는 중입니다…'),
+    ).toBeInTheDocument();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2500);
     });
     expect(screen.getByText('대기 중')).toBeInTheDocument();
+    // finished without failures -> inline success feedback in the card
+    expect(within(card).getByText('백업 배치가 완료되었습니다.')).toBeInTheDocument();
     const summary = screen.getByLabelText('마지막 배치 실행 요약');
     expect(summary).toHaveTextContent('사진 7장 수집');
     expect(summary).toHaveTextContent('성공 7건');
+    expect(summary).toHaveTextContent('오류 0개');
 
     // unmount cleans up the polling timer: no more fetch calls afterwards
     const callsBeforeUnmount = fetchMock.mock.calls.length;
@@ -228,7 +238,7 @@ describe('AdminPage', () => {
       const method = init.method ?? 'GET';
       if (url === '/api/admin/batch/status') {
         statusCalls += 1;
-        if (statusCalls <= 2) return jsonReply({ running: statusCalls === 2, lastSummary: null });
+        if (statusCalls === 1) return jsonReply({ running: false, lastSummary: null }); // mount
         return errorReply('INTERNAL_ERROR', 500); // first poll fails
       }
       if (url === '/api/admin/batch/run' && method === 'POST') return jsonReply({ status: 'STARTED' }, 202);
@@ -242,11 +252,15 @@ describe('AdminPage', () => {
     await act(async () => {});
     expect(screen.getByText('실행 중')).toBeInTheDocument();
 
-    // first poll tick -> 500 -> polling stops, error shown, pill back to idle
+    // first poll tick -> 500 -> polling stops, error shown (top banner + inline
+    // card feedback), pill back to idle
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2500);
     });
-    expect(screen.getByText(/일시적인 오류가 발생했습니다/)).toBeInTheDocument();
+    const errorMessages = screen.getAllByText(/일시적인 오류가 발생했습니다/);
+    expect(errorMessages.length).toBeGreaterThanOrEqual(2); // ErrorBanner + inline batchFeedback
+    const card = screen.getByLabelText('수동 배치 실행');
+    expect(within(card).getByText(/일시적인 오류가 발생했습니다/)).toBeInTheDocument();
     expect(screen.getByText('대기 중')).toBeInTheDocument();
 
     // polling was stopped: no further fetch calls even after more time
@@ -275,7 +289,11 @@ describe('AdminPage', () => {
     await act(async () => {});
     fireEvent.click(screen.getByRole('button', { name: '지금 백업 실행' }));
     await act(async () => {});
-    expect(screen.getByText(/이미 백업 배치가 실행 중입니다/)).toBeInTheDocument();
+    expect(screen.getByText(/이미 백업 배치가 실행 중입니다 \(409\)/)).toBeInTheDocument();
+    const card = screen.getByLabelText('수동 배치 실행');
+    expect(
+      within(card).getByText('이미 백업 배치가 실행 중입니다. 진행 상태를 확인하는 중입니다…'),
+    ).toBeInTheDocument();
     expect(screen.getByText('실행 중')).toBeInTheDocument();
   });
 
@@ -459,5 +477,83 @@ describe('AdminPage', () => {
     expect(runCall).toBeDefined();
     expect(JSON.parse((runCall![1] as RequestInit).body as string)).toEqual({ sinceDate: '2026-04-01' });
     expect(((runCall![1] as RequestInit).headers as Record<string, string>)['Content-Type']).toBe('application/json');
+  });
+
+  it('shows an inline error feedback and a red 오류 N개 in the summary when the finished batch had failures', async () => {
+    vi.useFakeTimers();
+    setXsrfCookie('tok');
+    const SUMMARY_FAILED = {
+      ...SUMMARY,
+      collection: { sourcesVisited: 2, photosCollected: 5, sourcesExpired: 0, sourcesFailed: 2 },
+      delivery: { processed: 5, succeeded: 4, failed: 1, skippedShortCircuited: 0 },
+    };
+    stubAdmin({
+      statusSequence: [
+        { running: false, lastSummary: null }, // mount
+        { running: true, lastSummary: null }, // poll 1
+        { running: false, lastSummary: SUMMARY_FAILED }, // poll 2 -> finished with failures
+      ],
+    });
+    renderWithProviders(<AdminPage />, { user: TEST_ADMIN });
+    await act(async () => {});
+    const card = screen.getByLabelText('수동 배치 실행');
+    // no feedback before the run starts
+    expect(within(card).queryByText(/진행 상태를 확인하는 중/)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '지금 백업 실행' }));
+    await act(async () => {});
+    // inline "started" feedback visible inside the card (no scrolling to the top banner)
+    expect(
+      within(card).getByText('백업 배치가 시작되었습니다. 진행 상태를 확인하는 중입니다…'),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    // finished with failures -> inline error feedback inside the card
+    expect(
+      within(card).getByText('백업 배치가 완료되었으나 일부 오류가 발생했습니다. 아래 실행 결과를 확인해 주세요.'),
+    ).toBeInTheDocument();
+    // the summary lists 오류 2개 highlighted in red
+    const summary = within(card).getByLabelText('마지막 배치 실행 요약');
+    const errorCount = within(summary).getByText('오류 2개');
+    expect(errorCount).toBeInTheDocument();
+    expect(errorCount.className).toContain('text-red-600');
+    expect(summary).toHaveTextContent('실패 1건');
+  });
+
+  it('auto-starts polling on mount when a batch is already running (reload case)', async () => {
+    vi.useFakeTimers();
+    setXsrfCookie('tok');
+    const fetchMock = stubAdmin({
+      statusSequence: [
+        { running: true, lastSummary: null }, // mount -> already running
+        { running: true, lastSummary: null }, // poll 1
+        { running: false, lastSummary: SUMMARY }, // poll 2 -> finished
+      ],
+    });
+    renderWithProviders(<AdminPage />, { user: TEST_ADMIN });
+    await act(async () => {});
+    expect(screen.getByText('실행 중')).toBeInTheDocument();
+    const statusCallsAfterMount = fetchMock.mock.calls.filter(([url]) => url === '/api/admin/batch/status').length;
+    expect(statusCallsAfterMount).toBe(1);
+
+    // no button was clicked, yet the mount-time running state drives polling
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    expect(screen.getByText('실행 중')).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    const statusCalls = fetchMock.mock.calls.filter(([url]) => url === '/api/admin/batch/status').length;
+    expect(statusCalls).toBe(3); // mount + 2 auto poll ticks without any click
+    expect(screen.getByText('대기 중')).toBeInTheDocument();
+    const card = screen.getByLabelText('수동 배치 실행');
+    expect(within(card).getByText('백업 배치가 완료되었습니다.')).toBeInTheDocument();
+    expect(within(card).getByLabelText('마지막 배치 실행 요약')).toHaveTextContent('오류 0개');
   });
 });

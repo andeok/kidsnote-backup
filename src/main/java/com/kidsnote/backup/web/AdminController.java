@@ -142,7 +142,7 @@ public class AdminController {
                 summary.finishedAt() == null ? null : summary.finishedAt().toString(),
                 new BatchRunResponse.CollectionCounters(
                         summary.collection().sourcesVisited(), summary.collection().photosCollected(),
-                        summary.collection().sourcesExpired()),
+                        summary.collection().sourcesExpired(), summary.collection().sourcesFailed()),
                 new BatchRunResponse.DeliveryCounters(
                         summary.delivery().processed(), summary.delivery().succeeded(), summary.delivery().failed(),
                         summary.delivery().skippedShortCircuited()),

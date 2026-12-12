@@ -23,6 +23,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.Test;
 
 import com.kidsnote.backup.client.KidsnoteApiClient;
+import com.kidsnote.backup.client.KidsnoteApiException;
 import com.kidsnote.backup.client.KidsnoteReportImage;
 import com.kidsnote.backup.client.KidsnoteSession;
 import com.kidsnote.backup.client.SessionExpiredException;
@@ -51,6 +52,7 @@ class KidsnoteCollectionServiceTest extends ServiceTestSupport {
     static final class FakeKidsnoteApiClient implements KidsnoteApiClient {
         final Map<String, List<KidsnoteReportImage>> imagesByChild = new HashMap<>();
         final Set<String> expiredChildren = new HashSet<>();
+        final Set<String> apiFailingChildren = new HashSet<>();
         final List<String> downloads = new CopyOnWriteArrayList<>();
 
         @Override
@@ -62,6 +64,10 @@ class KidsnoteCollectionServiceTest extends ServiceTestSupport {
         public List<KidsnoteReportImage> fetchReportImages(String sessionId, String childId) {
             if (expiredChildren.contains(childId)) {
                 throw new SessionExpiredException();
+            }
+            if (apiFailingChildren.contains(childId)) {
+                // static, safe message like the real client produces
+                throw new KidsnoteApiException("Kidsnote reports feed returned HTTP 500");
             }
             return imagesByChild.getOrDefault(childId, List.of());
         }
@@ -291,6 +297,35 @@ class KidsnoteCollectionServiceTest extends ServiceTestSupport {
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    @Test
+    void kidsnoteApiExceptionOfOneSourceIsCountedAsFailedAndOtherSourcesStayIsolated() {
+        User user = insertUser("u1");
+        KidsnoteSource broken = insertSource(user.userId(), "childA", "sessA");
+        KidsnoteSource good = insertSource(user.userId(), "childB", "sessB");
+        DeliveryTarget sftp = insertTarget(user.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"out\"}");
+        subscriptionRepository.upsert(broken.sourceId(), sftp.targetId(), true);
+        subscriptionRepository.upsert(good.sourceId(), sftp.targetId(), true);
+
+        FakeKidsnoteApiClient fake = new FakeKidsnoteApiClient();
+        fake.apiFailingChildren.add("childA");
+        fake.imagesByChild.put("childB", List.of(
+                new KidsnoteReportImage("r1", "img1", URI.create("https://cdn.example.com/1.jpg"),
+                        Instant.parse("2026-05-20T06:30:00Z"), "A.jpg")));
+
+        CollectionSummary summary = newService(fake, new RecordingSleeper()).collectActiveSources();
+
+        assertEquals(2, summary.sourcesVisited());
+        assertEquals(1, summary.sourcesFailed(), "the KidsnoteApiException source must be counted as failed");
+        assertEquals(0, summary.sourcesExpired(), "an API error is not a session expiry");
+        assertEquals(1, summary.photosCollected(), "the other source must still be collected");
+        assertEquals(SourceStatus.ACTIVE,
+                sourceRepository.findById(broken.sourceId()).orElseThrow().status(),
+                "a KidsnoteApiException must not flip the source to EXPIRED");
+        assertEquals(SourceStatus.ACTIVE,
+                sourceRepository.findById(good.sourceId()).orElseThrow().status());
+        assertTrue(photoRepository.findBySourceIdAndImageId(good.sourceId(), "img1").isPresent());
     }
 
     @Test

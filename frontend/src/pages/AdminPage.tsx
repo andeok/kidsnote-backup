@@ -69,6 +69,11 @@ export function AdminPage() {
   const [batchLoading, setBatchLoading] = useState(true);
   const [batchRunning, setBatchRunning] = useState(false);
   const [triggering, setTriggering] = useState(false);
+  // Inline feedback inside the 수동 배치 실행 card: visible without scrolling
+  // to the top-of-page banners on mobile.
+  const [batchFeedback, setBatchFeedback] = useState<
+    { kind: 'info' | 'success' | 'error'; text: string } | null
+  >(null);
   // Optional KST since-date (YYYY-MM-DD) for a manual backfill batch run.
   const [batchSinceDate, setBatchSinceDate] = useState('');
 
@@ -123,8 +128,20 @@ export function AdminPage() {
           setBatchStatus(status);
           setBatchRunning(status.running);
           if (!status.running) {
-            // Batch finished — stop polling and show the last summary.
+            // Batch finished — stop polling, clear stale top notice, and show the
+            // outcome inline in the 수동 배치 실행 card (plus the last summary below).
             stopPolling();
+            setNotice('');
+            const sourcesFailed = status.lastSummary?.collection.sourcesFailed ?? 0;
+            const deliveryFailed = status.lastSummary?.delivery.failed ?? 0;
+            if (sourcesFailed > 0 || deliveryFailed > 0) {
+              setBatchFeedback({
+                kind: 'error',
+                text: '백업 배치가 완료되었으나 일부 오류가 발생했습니다. 아래 실행 결과를 확인해 주세요.',
+              });
+            } else {
+              setBatchFeedback({ kind: 'success', text: '백업 배치가 완료되었습니다.' });
+            }
           }
         } catch (err) {
           // Polling error (401/403/5xx/network): stop polling and surface the error.
@@ -132,7 +149,9 @@ export function AdminPage() {
           stopPolling();
           setBatchRunning(false);
           setNotice('');
-          setError(koreanMessageForError(err));
+          const message = koreanMessageForError(err);
+          setError(message);
+          setBatchFeedback({ kind: 'error', text: message });
         }
       })();
     }, POLL_INTERVAL_MS);
@@ -142,6 +161,13 @@ export function AdminPage() {
     mountedRef.current = true;
     setBatchLoading(true);
     loadStatus()
+      .then((status) => {
+        // A batch still running from before a page reload must be tracked
+        // automatically — start polling right away.
+        if (mountedRef.current && status.running) {
+          startPolling();
+        }
+      })
       .catch((err) => {
         if (mountedRef.current) setError(koreanMessageForError(err));
       })
@@ -161,7 +187,7 @@ export function AdminPage() {
       mountedRef.current = false;
       stopPolling();
     };
-  }, [loadStatus, loadInviteCodes, stopPolling]);
+  }, [loadStatus, loadInviteCodes, startPolling, stopPolling]);
 
   const issueInviteCode = async (hours: number) => {
     setError('');
@@ -221,6 +247,7 @@ export function AdminPage() {
   const onTriggerBatch = async () => {
     setError('');
     setNotice('');
+    setBatchFeedback(null);
     setTriggering(true);
     const sinceDate = batchSinceDate.trim();
     try {
@@ -234,25 +261,38 @@ export function AdminPage() {
       if (!mountedRef.current) return;
       setNotice('백업 배치가 시작되었습니다 (202 Accepted). 완료되면 결과가 표시됩니다.');
       setBatchRunning(true);
+      setBatchFeedback({
+        kind: 'info',
+        text: '백업 배치가 시작되었습니다. 진행 상태를 확인하는 중입니다…',
+      });
       startPolling();
     } catch (err) {
       if (!mountedRef.current) return;
       if (err instanceof ApiError && err.code === 'BATCH_ALREADY_RUNNING') {
         setNotice('이미 백업 배치가 실행 중입니다 (409). 상태를 폴링합니다.');
         setBatchRunning(true);
+        setBatchFeedback({
+          kind: 'info',
+          text: '이미 백업 배치가 실행 중입니다. 진행 상태를 확인하는 중입니다…',
+        });
         startPolling();
       } else {
-        setError(koreanMessageForError(err));
+        const message = koreanMessageForError(err);
+        setError(message);
+        setBatchFeedback({ kind: 'error', text: message });
       }
     } finally {
       if (mountedRef.current) {
+        // Only restore the button state here: calling loadStatus() now would
+        // overwrite batchRunning for runs that finish quickly or fail —
+        // startPolling() keeps the status (and the inline feedback) fresh.
         setTriggering(false);
-        void loadStatus().catch(() => {});
       }
     }
   };
 
   const summary = batchStatus?.lastSummary ?? null;
+  const sourcesFailed = summary?.collection.sourcesFailed ?? 0;
 
   return (
     <div className="flex flex-col gap-4">
@@ -422,6 +462,22 @@ export function AdminPage() {
           {triggering ? '실행 요청 중…' : '지금 백업 실행'}
         </button>
 
+        {batchFeedback && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`rounded-lg border px-3 py-2 text-sm ${
+              batchFeedback.kind === 'error'
+                ? 'border-red-300 bg-red-50 text-red-800'
+                : batchFeedback.kind === 'success'
+                  ? 'border-green-300 bg-green-50 text-green-800'
+                  : 'border-blue-300 bg-blue-50 text-blue-800'
+            }`}
+          >
+            {batchFeedback.text}
+          </div>
+        )}
+
         {batchRunning && (
           <p className="flex items-center gap-2 text-sm text-amber-700" role="status">
             <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-amber-300 border-t-amber-600" />
@@ -437,7 +493,10 @@ export function AdminPage() {
             <ul className="list-disc space-y-1 pl-5 text-slate-700">
               <li>
                 수집: 연동 {summary.collection.sourcesVisited}개 방문, 사진 {summary.collection.photosCollected}장
-                수집, 세션 만료 {summary.collection.sourcesExpired}개
+                수집, 세션 만료 {summary.collection.sourcesExpired}개,{' '}
+                <span className={sourcesFailed > 0 ? 'font-semibold text-red-600' : undefined}>
+                  오류 {sourcesFailed}개
+                </span>
               </li>
               <li>
                 전송: 처리 {summary.delivery.processed}건, 성공 {summary.delivery.succeeded}건, 실패{' '}

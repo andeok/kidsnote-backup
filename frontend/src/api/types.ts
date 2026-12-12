@@ -144,7 +144,7 @@ export interface BatchRunResponse {
   executed: boolean;
   startedAt: string | null;
   finishedAt: string | null;
-  collection: { sourcesVisited: number; photosCollected: number; sourcesExpired: number };
+  collection: { sourcesVisited: number; photosCollected: number; sourcesExpired: number; sourcesFailed?: number };
   delivery: { processed: number; succeeded: number; failed: number; skippedShortCircuited: number };
   cleanup: { stagingFilesDeleted: number; photosForceExpired: number };
 }

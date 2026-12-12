@@ -1008,4 +1008,156 @@ class HttpKidsnoteApiClientTest {
                 "default backfill cap is 50 pages per feed (= 1,000 entries per feed at page_size 20)");
         assertEquals(3, new BackupProperties().getKidsnoteMaxPagesPerFeed(), "incremental cap unchanged");
     }
+
+    // ---------- bare continuation tokens in `next` (live www.kidsnote.com shape) ----------
+
+    @Test
+    void bareStringAndNumericNextTokensAreAppendedAsPageParamToTheInitialUrl() {
+        properties.setKidsnoteMaxPagesPerFeed(10); // 4 pages are stubbed below
+        client = newClient(new HttpClientConfig().kidsnoteApiHttpClient(), new HttpClientConfig().cdnDownloadHttpClient());
+        // page 1 -> next: "cursor_page_2" (bare opaque string token)
+        reportsBodiesByQuery.put(PAGE1_QUERY,
+                "{\"results\":[{\"id\":1,\"attached_images\":[{\"id\":11,\"original\":\"http://127.0.0.1:1/cdn/p1.jpg\"}]}],"
+                        + "\"next\":\"cursor_page_2\"}");
+        // resolved: initial + "&page=cursor_page_2" -> raw query "page_size=20&page=cursor_page_2"
+        reportsBodiesByQuery.put("page_size=20&page=cursor_page_2",
+                "{\"results\":[{\"id\":2,\"attached_images\":[{\"id\":12,\"original\":\"http://127.0.0.1:1/cdn/p2.jpg\"}]}],"
+                        + "\"next\":\"cD0y/x+y\"}"); // token needing URL encoding
+        // URLEncoder encodes '/' and '+' -> raw query "page_size=20&page=cD0y%2Fx%2By"
+        reportsBodiesByQuery.put("page_size=20&page=cD0y%2Fx%2By",
+                "{\"results\":[{\"id\":3,\"attached_images\":[{\"id\":13,\"original\":\"http://127.0.0.1:1/cdn/p3.jpg\"}]}],"
+                        + "\"next\":4}"); // bare NUMERIC token
+        reportsBodiesByQuery.put("page_size=20&page=4",
+                "{\"results\":[{\"id\":4,\"attached_images\":[{\"id\":14,\"original\":\"http://127.0.0.1:1/cdn/p4.jpg\"}]}],"
+                        + "\"next\":null}");
+
+        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-1");
+
+        assertEquals(4, reportsHits.get(),
+                "bare string / encoded / numeric tokens must paginate via &page= on the INITIAL url");
+        assertEquals(4, images.size());
+        assertEquals("report_11", images.get(0).imageId());
+        assertEquals("report_12", images.get(1).imageId());
+        assertEquals("report_13", images.get(2).imageId());
+        assertEquals("report_14", images.get(3).imageId());
+        assertEquals("/api/v1_2/children/child-1/reports/", lastReportsPath.get(),
+                "bare tokens must keep the feed path of the initial URL");
+        assertTrue(reportsPageCookies.stream().allMatch("sessionid=sess-SECRET-A"::equals),
+                "every bare-token page must carry the explicit session cookie");
+    }
+
+    @Test
+    void repeatedNextTokenStopsPaginationInsteadOfLoopingForever() {
+        reportsBodiesByQuery.put(PAGE1_QUERY,
+                "{\"results\":[{\"id\":1,\"attached_images\":[{\"id\":11,\"original\":\"http://127.0.0.1:1/cdn/p1.jpg\"}]}],"
+                        + "\"next\":\"same-token\"}");
+        // page 2 returns the SAME bare token -> resolves to the SAME url -> must stop
+        reportsBodiesByQuery.put("page_size=20&page=same-token",
+                "{\"results\":[{\"id\":2,\"attached_images\":[{\"id\":12,\"original\":\"http://127.0.0.1:1/cdn/p2.jpg\"}]}],"
+                        + "\"next\":\"same-token\"}");
+
+        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-1");
+
+        assertEquals(2, reportsHits.get(), "the duplicate page URL must not be requested again (no infinite loop)");
+        assertEquals(2, images.size());
+        assertEquals("report_11", images.get(0).imageId());
+        assertEquals("report_12", images.get(1).imageId());
+    }
+
+    @Test
+    void dateWrittenAndHighImageUrlFallbacksAreParsed() {
+        reportsBodiesByQuery.put(PAGE1_QUERY, """
+                {"results":[
+                  {"id":5,"date_written":"2026-04-01","attached_images":[
+                    {"id":51,"high":"http://127.0.0.1:1/cdn/high.jpg"}
+                  ]}
+                ],"next":null}
+                """);
+
+        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-1");
+
+        assertEquals(1, images.size());
+        KidsnoteReportImage img = images.get(0);
+        assertEquals("report:5", img.reportId());
+        assertEquals(URI.create("http://127.0.0.1:1/cdn/high.jpg"), img.imageUrl(), "high image-url fallback");
+        assertEquals("high.jpg", img.originalFileName(), "file name falls back to the URL path segment");
+        // 2026-04-01 at start of day in Asia/Seoul == 2026-03-31T15:00:00Z
+        assertEquals(java.time.Instant.parse("2026-03-31T15:00:00Z"), img.takenAt(),
+                "date_written (bare yyyy-MM-dd) must parse as start-of-day Asia/Seoul");
+    }
+
+    @Test
+    void bareNextTokenWithControlCharactersOrWhitespaceIsRejectedAsMalformed() {
+        // JSON escape \r decodes to a real CR inside the token
+        reportsBodiesByQuery.put(PAGE1_QUERY, "{\"results\":[],\"next\":\"bad\\rtoken\"}");
+        KidsnoteApiException e1 = assertThrows(KidsnoteApiException.class,
+                () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+        assertEquals("Kidsnote pagination URL is malformed", e1.getMessage());
+
+        reportsBodiesByQuery.put(PAGE1_QUERY, "{\"results\":[],\"next\":\"bad token\"}");
+        KidsnoteApiException e2 = assertThrows(KidsnoteApiException.class,
+                () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+        assertEquals("Kidsnote pagination URL is malformed", e2.getMessage());
+        assertFalse(e2.getMessage().contains("bad token"), "the token must not be echoed");
+
+        reportsBodiesByQuery.put(PAGE1_QUERY, "{\"results\":[],\"next\":\"bad\\u0000token\"}");
+        KidsnoteApiException e3 = assertThrows(KidsnoteApiException.class,
+                () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+        assertEquals("Kidsnote pagination URL is malformed", e3.getMessage());
+
+        reportsBodiesByQuery.put(PAGE1_QUERY, "{\"results\":[],\"next\":\"bad\\ntoken\"}");
+        assertThrows(KidsnoteApiException.class, () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+
+        // Leading/trailing control characters must also be rejected (not stripped by trim)
+        reportsBodiesByQuery.put(PAGE1_QUERY, "{\"results\":[],\"next\":\"\\r\\n2\\r\\n\"}");
+        KidsnoteApiException e4 = assertThrows(KidsnoteApiException.class,
+                () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+        assertEquals("Kidsnote pagination URL is malformed", e4.getMessage());
+    }
+
+    @Test
+    void schemePrefixedNextValuesAreRejectedWhileIsoTimestampBareTokenWorks() {
+        for (String badNext : new String[] { "javascript:alert(1)", "foo:bar", "http:evil.com" }) {
+            reportsBodiesByQuery.clear();
+            reportsHits.set(0);
+            reportsBodiesByQuery.put(PAGE1_QUERY, "{\"results\":[],\"next\":\"" + badNext + "\"}");
+            assertThrows(KidsnoteApiException.class,
+                    () -> client.fetchReportImages("sess-SECRET-A", "child-1"),
+                    "scheme-prefixed next must be rejected: " + badNext);
+            assertEquals(1, reportsHits.get(), "scheme-prefixed next must never be requested: " + badNext);
+        }
+
+        // ISO timestamp bare token starts with a digit -> not a URI scheme, encoded into &page=
+        reportsBodiesByQuery.clear();
+        reportsHits.set(0);
+        reportsBodiesByQuery.put(PAGE1_QUERY,
+                "{\"results\":[{\"id\":1,\"created\":\"\",\"date_written\":\"2026-04-01\","
+                        + "\"attached_images\":[{\"id\":11,\"original\":\"http://127.0.0.1:1/cdn/t1.jpg\"}]}],"
+                        + "\"next\":\"2026-04-01T12:00:00\"}");
+        reportsBodiesByQuery.put("page_size=20&page=2026-04-01T12%3A00%3A00",
+                "{\"results\":[{\"id\":2,\"created\":\"2026-04-01T11:00:00+09:00\","
+                        + "\"attached_images\":[{\"id\":12,\"original\":\"http://127.0.0.1:1/cdn/t2.jpg\"}]}],"
+                        + "\"next\":null}");
+        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-1");
+        assertEquals(2, reportsHits.get());
+        assertEquals(2, images.size());
+        assertEquals(java.time.Instant.parse("2026-03-31T15:00:00Z"), images.get(0).takenAt(),
+                "blank created must fall back to date_written");
+    }
+
+    @Test
+    void non200FeedStatusMessageCarriesOnlyTheStaticFeedLabelAndStatus() {
+        reportsForceStatus = 500;
+        KidsnoteApiException e = assertThrows(KidsnoteApiException.class,
+                () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+        assertEquals("Kidsnote reports feed returned HTTP 500", e.getMessage());
+        assertFalse(e.getMessage().contains("child-1"), "child id must not leak");
+        assertFalse(e.getMessage().contains("sess-SECRET-A"), "session id must not leak");
+
+        reportsForceStatus = null; // reports back to normal
+        albumsForceStatus = 503;
+        KidsnoteApiException e2 = assertThrows(KidsnoteApiException.class,
+                () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
+        assertEquals("Kidsnote albums feed returned HTTP 503", e2.getMessage());
+    }
 }

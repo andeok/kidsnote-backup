@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -13,8 +14,11 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -71,10 +75,14 @@ import tools.jackson.databind.ObjectMapper;
  *       {@code GET /api/v1_2/children/{childId}/albums/?page_size=20}
  *       (ids prefixed {@code album:}, 404 tolerated); each page is
  *       {@code {"results":[{"id":..,"created":..,"attached_images":[{"id":..,"original":..,"original_file_name":..}]}],"next":..}}
- *       and {@code next} is followed only while it resolves to the SAME
+ *       and {@code next} is either a URL/relative reference or a BARE
+ *       continuation token (page number / cursor / date string), which is
+ *       re-attached to the initial page URL as {@code ?page=...}; either
+ *       form is followed only while it resolves to the SAME
  *       scheme/host/port as the configured base URL (max
- *       {@code kidsnoteMaxPagesPerFeed} pages per feed) — otherwise the
- *       {@code sessionid} cookie would leak to a foreign origin (SSRF)</li>
+ *       {@code kidsnoteMaxPagesPerFeed} pages per feed, and never the same
+ *       page twice) — otherwise the {@code sessionid} cookie would leak to
+ *       a foreign origin (SSRF)</li>
  * </ul></p>
  */
 @Component
@@ -99,6 +107,11 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
     private static final String ALBUM_IMAGE_ID_PREFIX = "album_";
     /** Child-id whitelist (M-2): a safe URL path segment, nothing else. */
     private static final Pattern CHILD_ID_PATTERN = Pattern.compile("^[A-Za-z0-9_-]+$");
+    /** URI scheme detector (RFC 3986): {@code scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"}. */
+    private static final Pattern URI_SCHEME_PATTERN = Pattern.compile("^[A-Za-z][A-Za-z0-9+.-]*:");
+    /** Feed label for the static, non-sensitive HTTP status error message. */
+    private static final String REPORTS_FEED_LABEL = "reports";
+    private static final String ALBUMS_FEED_LABEL = "albums";
 
     private final HttpClient apiClient;
     private final HttpClient cdnClient;
@@ -286,33 +299,50 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
                 ? Math.max(1, maxPagesPerFeed)
                 : Math.max(1, backfillMaxPagesPerFeed);
         List<KidsnoteReportImage> result = new ArrayList<>();
-        result.addAll(fetchFeed(sessionId, childId, REPORTS_SUFFIX, REPORT_ID_PREFIX, REPORT_IMAGE_ID_PREFIX,
-                false, sinceInclusive, maxPages));
+        result.addAll(fetchFeed(sessionId, childId, REPORTS_FEED_LABEL, REPORTS_SUFFIX, REPORT_ID_PREFIX,
+                REPORT_IMAGE_ID_PREFIX, false, sinceInclusive, maxPages));
         // Some institutions do not use the album feature: a 404 there is
         // tolerated as an empty feed (302/401/403/text/html still raise
         // SessionExpiredException inside fetchFeed via ensureSessionAlive).
-        result.addAll(fetchFeed(sessionId, childId, ALBUMS_SUFFIX, ALBUM_ID_PREFIX, ALBUM_IMAGE_ID_PREFIX,
-                true, sinceInclusive, maxPages));
+        result.addAll(fetchFeed(sessionId, childId, ALBUMS_FEED_LABEL, ALBUMS_SUFFIX, ALBUM_ID_PREFIX,
+                ALBUM_IMAGE_ID_PREFIX, true, sinceInclusive, maxPages));
         return result;
     }
 
     /**
      * Fetches one DRF-paginated feed ({@code results} + {@code next}) with the
-     * {@code sessionid} cookie. {@code next} is resolved against the CURRENT
-     * page URL (so query-only relative refs like {@code ?page=2} keep the feed
-     * path) and followed only while it stays on the SAME scheme/host/port as
-     * the configured base URL and the {@code maxPages} cap is not reached; a
-     * foreign origin would leak the session cookie (SSRF), so it aborts before
-     * any request is sent. When {@code sinceInclusive} is non-null, pagination
-     * additionally stops early on the first page whose dated entries are all
-     * older than {@code sinceInclusive} (newest-first feed).
+     * {@code sessionid} cookie. {@code next} is either a URL/relative
+     * reference (resolved against the CURRENT page URL, so query-only refs
+     * like {@code ?page=2} keep the feed path) or a BARE continuation token
+     * (page number, cursor string, date string, ...), which the live
+     * {@code www.kidsnote.com} web API returns as well — a bare token is
+     * re-attached to the INITIAL page URL as the {@code page} query parameter.
+     * Either form is followed only while it stays on the SAME
+     * scheme/host/port as the configured base URL and the {@code maxPages} cap
+     * is not reached; a foreign origin would leak the session cookie (SSRF), so
+     * it aborts before any request is sent. A page URL that was already
+     * requested is never requested again (infinite-loop guard). When
+     * {@code sinceInclusive} is non-null, pagination additionally stops early
+     * on the first page whose dated entries are all older than
+     * {@code sinceInclusive} (newest-first feed).
+     *
+     * @param feedLabel static, non-sensitive feed name ("reports"/"albums")
+     *                  used only in the HTTP-status error message
      */
-    private List<KidsnoteReportImage> fetchFeed(String sessionId, String childId,
+    private List<KidsnoteReportImage> fetchFeed(String sessionId, String childId, String feedLabel,
             String pathSuffix, String reportIdPrefix, String imageIdPrefix, boolean tolerateNotFound,
             Instant sinceInclusive, int maxPages) {
         List<KidsnoteReportImage> result = new ArrayList<>();
-        URI current = uri(CHILD_FEED_PREFIX + childId + pathSuffix);
+        URI initial = uri(CHILD_FEED_PREFIX + childId + pathSuffix);
+        // Infinite-loop guard: a repeated `next` (e.g. the same bare token
+        // returned twice) must never cycle pages forever — each page URL is
+        // requested at most once.
+        Set<URI> seenPages = new HashSet<>();
+        URI current = initial;
         for (int page = 1; page <= maxPages && current != null; page++) {
+            if (!seenPages.add(current)) {
+                break; // this exact page was already fetched — stop instead of looping
+            }
             HttpResponse<String> response = sendApi(getJson(current, sessionId));
             ensureSessionAlive(response);
             int status = response.statusCode();
@@ -320,7 +350,8 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
                 return result; // feed not available for this child/institution
             }
             if (status != 200) {
-                throw new KidsnoteApiException("Kidsnote feed request returned an unexpected status");
+                // Static message only: no URL, body, token or child id (AGENTS.md 1.1).
+                throw new KidsnoteApiException("Kidsnote " + feedLabel + " feed returned HTTP " + status);
             }
             JsonNode root = parseJson(response.body());
             boolean allDatedItemsOlderThanSince = parseFeedPage(root, reportIdPrefix, imageIdPrefix, result, sinceInclusive);
@@ -337,17 +368,58 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
             if (next == null || next.isBlank()) {
                 break;
             }
-            URI resolved;
+            current = resolveNextPage(initial, current, next);
+        }
+        return result;
+    }
+
+    /**
+     * Resolves the raw {@code next} field of a feed page to the next request
+     * URI. URL/relative forms ({@code /path}, {@code ?query}, absolute URLs,
+     * scheme-prefixed values) are resolved against the CURRENT page URL
+     * (M-3: query-only refs keep the feed path); anything else is a BARE
+     * continuation token (page number, opaque cursor, date string, ...) and
+     * is appended to the INITIAL page URL as the {@code page} query
+     * parameter, URL-encoded. Every resolved candidate passes
+     * {@link #requireSameOriginAsBase(URI)} before it is returned, so the
+     * session cookie can never leak to a foreign origin (SSRF).
+     */
+    private URI resolveNextPage(URI initial, URI current, String rawNext) {
+        // Reject raw control characters before trim() so leading/trailing CR/LF/NUL
+        // cannot be silently stripped away.
+        for (int i = 0; i < rawNext.length(); i++) {
+            char ch = rawNext.charAt(i);
+            if (ch < 0x20 || ch == 0x7F) {
+                throw new KidsnoteApiException("Kidsnote pagination URL is malformed");
+            }
+        }
+        String trimmed = rawNext.trim();
+        boolean urlLike = trimmed.startsWith("/") || trimmed.startsWith("?")
+                || trimmed.contains("://") || URI_SCHEME_PATTERN.matcher(trimmed).lookingAt();
+        URI resolved;
+        if (urlLike) {
             try {
                 // M-3: resolve against the current page, not the bare base URL.
-                resolved = current.resolve(next.trim());
+                resolved = current.resolve(trimmed);
             } catch (IllegalArgumentException e) {
                 throw new KidsnoteApiException("Kidsnote pagination URL is malformed");
             }
-            requireSameOriginAsBase(resolved);
-            current = resolved;
+        } else {
+            // Bare continuation token: reject any whitespace before placing into query.
+            for (int i = 0; i < trimmed.length(); i++) {
+                if (Character.isWhitespace(trimmed.charAt(i))) {
+                    throw new KidsnoteApiException("Kidsnote pagination URL is malformed");
+                }
+            }
+            try {
+                String sep = initial.getRawQuery() == null ? "?page=" : "&page=";
+                resolved = URI.create(initial.toString() + sep + URLEncoder.encode(trimmed, StandardCharsets.UTF_8));
+            } catch (IllegalArgumentException e) {
+                throw new KidsnoteApiException("Kidsnote pagination URL is malformed");
+            }
         }
-        return result;
+        requireSameOriginAsBase(resolved);
+        return resolved;
     }
 
     /**
@@ -372,8 +444,11 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
             String rawId = textOrNull(item, "id");
             String reportId = (rawId == null || rawId.isBlank()) ? null : reportIdPrefix + rawId;
             String created = textOrNull(item, "created");
-            if (created == null) {
+            if (created == null || created.isBlank()) {
                 created = textOrNull(item, "created_at");
+            }
+            if (created == null || created.isBlank()) {
+                created = textOrNull(item, "date_written");
             }
             Instant takenAt = parseInstant(created);
             if (sinceInclusive != null && takenAt != null) {
@@ -399,6 +474,9 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
                 String url = textOrNull(image, "original");
                 if (url == null || url.isBlank()) {
                     url = textOrNull(image, "large");
+                }
+                if (url == null || url.isBlank()) {
+                    url = textOrNull(image, "high");
                 }
                 if (url == null || url.isBlank()) {
                     url = textOrNull(image, "url");
@@ -666,6 +744,12 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
         return child == null || child.isNull() ? null : child.asText();
     }
 
+    /**
+     * Parses a feed entry timestamp: ISO offset date-time first, then a bare
+     * ISO instant, and finally a plain date ({@code yyyy-MM-dd}, e.g. the
+     * {@code date_written} field) interpreted as the start of that day in
+     * Asia/Seoul (the kidsnote service timezone).
+     */
     private static Instant parseInstant(String text) {
         if (text == null || text.isBlank()) {
             return null;
@@ -676,7 +760,11 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
             try {
                 return Instant.parse(text);
             } catch (RuntimeException e2) {
-                return null;
+                try {
+                    return LocalDate.parse(text).atStartOfDay(ZoneId.of("Asia/Seoul")).toInstant();
+                } catch (RuntimeException e3) {
+                    return null;
+                }
             }
         }
     }

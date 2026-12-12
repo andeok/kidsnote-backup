@@ -17,6 +17,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import com.kidsnote.backup.client.KidsnoteApiClient;
+import com.kidsnote.backup.client.KidsnoteApiException;
 import com.kidsnote.backup.client.KidsnoteReportImage;
 import com.kidsnote.backup.client.SessionExpiredException;
 import com.kidsnote.backup.config.BackupProperties;
@@ -141,6 +142,7 @@ public class KidsnoteCollectionService {
         int sourcesVisited = 0;
         int photosCollected = 0;
         int sourcesExpired = 0;
+        int sourcesFailed = 0;
         try {
             Files.createDirectories(stagingDir);
         } catch (IOException e) {
@@ -173,14 +175,22 @@ public class KidsnoteCollectionService {
                 }
             } catch (BatchInterruptedException e) {
                 throw e;
+            } catch (KidsnoteApiException e) {
+                // Kidsnote API failure (pagination/protocol): isolated like any
+                // other runtime failure, but its message is a static, safe
+                // string, so it can be logged as-is for diagnosis.
+                sourcesFailed++;
+                log.warn("Collection of source {} failed (isolated): KidsnoteApiException - {}",
+                        source.sourceId(), e.getMessage());
             } catch (RuntimeException e) {
                 // Any other failure of this source must not stop the other users' collection.
                 // M-9: log a static summary only — e.getMessage() may contain sensitive detail.
+                sourcesFailed++;
                 log.warn("Collection of source {} failed (isolated): Unexpected error ({})",
                         source.sourceId(), e.getClass().getSimpleName());
             }
         }
-        return new CollectionSummary(sourcesVisited, photosCollected, sourcesExpired);
+        return new CollectionSummary(sourcesVisited, photosCollected, sourcesExpired, sourcesFailed);
     }
 
     private int processSource(KidsnoteSource source, Instant sinceInclusive) {
