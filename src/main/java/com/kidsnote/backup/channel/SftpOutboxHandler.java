@@ -23,21 +23,29 @@ import tools.jackson.databind.ObjectMapper;
  * final name. The staging original is NEVER moved, so other channels can still
  * retry from it when this channel fails.
  *
- * <p>Path traversal defense: the configured {@code outboxDir}/{@code subDir}
- * is resolved against {@code outboxBaseDir} and the normalized absolute
- * result must stay inside it; the file name must not contain {@code /},
- * {@code \} or {@code ..}.</p>
+ * <p>Path traversal / symlink defense (review H-3): the configured
+ * {@code outboxDir}/{@code subDir} is resolved against {@code outboxBaseDir}
+ * and the normalized absolute result must stay inside it; after directory
+ * creation the REAL paths ({@code toRealPath()}) are compared again and any
+ * symbolic link on the target directory or the destination file is rejected.
+ * The file name must not be blank, must not be {@code .}/{@code ..}, must not
+ * contain {@code /}, {@code \}, NUL or control characters, and is length-capped;
+ * finally {@code destination.normalize().getParent()} must equal the target
+ * directory.</p>
  */
 @Component
 public class SftpOutboxHandler implements DeliveryChannelHandler {
 
     private static final Logger log = LoggerFactory.getLogger(SftpOutboxHandler.class);
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    private static final int MAX_FILE_NAME_LENGTH = 200;
 
     private final Path outboxBaseDir;
+    private final ObjectMapper objectMapper;
 
-    public SftpOutboxHandler(BackupProperties properties) {
+    public SftpOutboxHandler(BackupProperties properties, ObjectMapper objectMapper) {
         this.outboxBaseDir = properties.getOutboxBaseDir().toAbsolutePath().normalize();
+        this.objectMapper = objectMapper;
     }
 
     @Override
@@ -56,7 +64,7 @@ public class SftpOutboxHandler implements DeliveryChannelHandler {
             configuredDir = ".";
         }
 
-        // Path traversal defense: the final directory must stay inside outboxBaseDir.
+        // Path traversal defense (lexical): the final directory must stay inside outboxBaseDir.
         Path targetDir = outboxBaseDir.resolve(configuredDir).normalize();
         if (!targetDir.startsWith(outboxBaseDir)) {
             throw new DeliveryException(ErrorCategory.RETRYABLE,
@@ -66,27 +74,64 @@ public class SftpOutboxHandler implements DeliveryChannelHandler {
         String fileName = photo.fileName() != null && !photo.fileName().isBlank()
                 ? photo.fileName()
                 : stagingFile.getFileName().toString();
-        if (fileName.isBlank() || fileName.contains("/") || fileName.contains("\\") || fileName.contains("..")) {
+        requireSafeFileName(fileName);
+
+        Path destination = targetDir.resolve(fileName);
+        if (!destination.normalize().getParent().equals(targetDir)) {
             throw new DeliveryException(ErrorCategory.RETRYABLE, "Unsafe delivery file name rejected");
         }
 
         Path tmp = targetDir.resolve(".tmp_" + fileName);
-        Path destination = targetDir.resolve(fileName);
         try {
+            // Created lazily (not in the constructor) so bean creation has no filesystem side effects.
             Files.createDirectories(targetDir);
+            // Path traversal defense (physical): resolve symlinks and compare real paths.
+            if (Files.isSymbolicLink(targetDir)) {
+                throw new DeliveryException(ErrorCategory.RETRYABLE, "Outbox directory must not be a symbolic link");
+            }
+            Path realTargetDir = targetDir.toRealPath();
+            Path realBase = outboxBaseDir.toRealPath();
+            if (!realTargetDir.startsWith(realBase)) {
+                throw new DeliveryException(ErrorCategory.RETRYABLE,
+                        "Outbox directory escapes the configured outbox base directory");
+            }
+            if (Files.isSymbolicLink(destination) || Files.isSymbolicLink(tmp)) {
+                throw new DeliveryException(ErrorCategory.RETRYABLE, "Outbox destination must not be a symbolic link");
+            }
             // copy (never move) the staging original: it must survive for other channels
             Files.copy(stagingFile, tmp, StandardCopyOption.REPLACE_EXISTING);
             Files.move(tmp, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             log.info("Delivered photo {} to outbox target {} as {}", photo.photoId(), target.targetId(), fileName);
+        } catch (DeliveryException e) {
+            deleteQuietly(tmp);
+            throw e;
         } catch (IOException e) {
             deleteQuietly(tmp);
             throw new DeliveryException(ErrorCategory.RETRYABLE, "Failed to write the outbox file", e);
         }
     }
 
-    private static JsonNode parseConfig(String decryptedConfigJson) {
+    /** Strict file name validation (H-3): blank, "."/"..", separators, NUL, control chars, length. */
+    private static void requireSafeFileName(String fileName) {
+        if (fileName == null || fileName.isBlank() || fileName.equals(".") || fileName.equals("..")) {
+            throw new DeliveryException(ErrorCategory.RETRYABLE, "Unsafe delivery file name rejected");
+        }
+        if (fileName.contains("/") || fileName.contains("\\") || fileName.contains("\0")) {
+            throw new DeliveryException(ErrorCategory.RETRYABLE, "Unsafe delivery file name rejected");
+        }
+        for (int i = 0; i < fileName.length(); i++) {
+            if (Character.isISOControl(fileName.charAt(i))) {
+                throw new DeliveryException(ErrorCategory.RETRYABLE, "Unsafe delivery file name rejected");
+            }
+        }
+        if (fileName.length() > MAX_FILE_NAME_LENGTH) {
+            throw new DeliveryException(ErrorCategory.RETRYABLE, "Delivery file name is too long");
+        }
+    }
+
+    private JsonNode parseConfig(String decryptedConfigJson) {
         try {
-            JsonNode node = MAPPER.readTree(decryptedConfigJson);
+            JsonNode node = objectMapper.readTree(decryptedConfigJson);
             if (node == null || !node.isObject()) {
                 throw new IllegalArgumentException("not an object");
             }

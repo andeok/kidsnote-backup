@@ -1,6 +1,7 @@
 package com.kidsnote.backup.channel;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -22,10 +23,13 @@ import com.kidsnote.backup.domain.CollectedPhoto;
 import com.kidsnote.backup.domain.DeliveryTarget;
 import com.kidsnote.backup.domain.TargetStatus;
 
+import tools.jackson.databind.ObjectMapper;
+
 /**
  * Unit tests for {@link SftpOutboxHandler}: atomic copy-then-move delivery
- * (staging original preserved, no {@code .tmp_} residue) and path traversal
- * defense on both the configured directory and the file name.
+ * (staging original preserved, no {@code .tmp_} residue), path traversal
+ * defense on the configured directory and the file name (H-3), and
+ * symbolic-link escape blocking (P0-4).
  */
 class SftpOutboxHandlerTest {
 
@@ -45,7 +49,7 @@ class SftpOutboxHandlerTest {
         Files.createDirectories(outboxDir);
         BackupProperties properties = new BackupProperties();
         properties.setOutboxBaseDir(outboxDir);
-        handler = new SftpOutboxHandler(properties);
+        handler = new SftpOutboxHandler(properties, new ObjectMapper());
         target = new DeliveryTarget(1, 1, "pixel1", ChannelType.SFTP_OUTBOX, "v1:enc", TargetStatus.ACTIVE, null);
     }
 
@@ -117,6 +121,47 @@ class SftpOutboxHandlerTest {
         assertThrows(DeliveryException.class, () -> handler.deliver(target,
                 "{\"outboxDir\":\"" + tempDir.toAbsolutePath() + "\"}", photo("photo1.jpg", stagingFile), stagingFile));
         assertFalse(Files.exists(tempDir.resolve("photo1.jpg")), "must not write outside the outbox base");
+    }
+
+    @Test
+    void p0_4_edgeFileNamesAreRejected() throws IOException {
+        Path stagingFile = writeStaging("img1.jpg", "x".getBytes(StandardCharsets.UTF_8));
+        for (String bad : new String[] {".", "..", "evil\0.jpg", "evil\n.jpg", "evil\t.jpg",
+                "a/b.jpg", "a\\b.jpg", "..\\evil.jpg", "x".repeat(201)}) {
+            DeliveryException e = assertThrows(DeliveryException.class,
+                    () -> handler.deliver(target, "{\"subDir\":\"pixel1\"}", photo(bad, stagingFile), stagingFile),
+                    "fileName must be rejected: " + bad.replace('\0', '?').replace('\n', '?'));
+            assertFalse(e.getMessage().contains(bad), "rejected file name must not be echoed");
+        }
+        assertTrue(Files.isRegularFile(stagingFile));
+    }
+
+    @Test
+    void p0_4_symbolicLinkDirectoryEscapeIsBlocked() throws IOException {
+        Path stagingFile = writeStaging("img1.jpg", "x".getBytes(StandardCharsets.UTF_8));
+        // outbox/pixel1 is a symlink pointing OUTSIDE the outbox base
+        Path outside = tempDir.resolve("outside");
+        Files.createDirectories(outside);
+        Files.createSymbolicLink(outboxDir.resolve("pixel1"), outside);
+
+        assertThrows(DeliveryException.class, () -> handler.deliver(target,
+                "{\"subDir\":\"pixel1\"}", photo("photo1.jpg", stagingFile), stagingFile));
+        assertFalse(Files.exists(outside.resolve("photo1.jpg")), "nothing may be written through the symlink");
+        assertTrue(Files.isRegularFile(stagingFile));
+    }
+
+    @Test
+    void p0_4_symbolicLinkDestinationFileIsBlocked() throws IOException {
+        Path stagingFile = writeStaging("img1.jpg", "x".getBytes(StandardCharsets.UTF_8));
+        Path sub = outboxDir.resolve("pixel1");
+        Files.createDirectories(sub);
+        Path outside = tempDir.resolve("outside-target.jpg");
+        Files.write(outside, "outside".getBytes(StandardCharsets.UTF_8));
+        Files.createSymbolicLink(sub.resolve("photo1.jpg"), outside);
+
+        assertThrows(DeliveryException.class, () -> handler.deliver(target,
+                "{\"subDir\":\"pixel1\"}", photo("photo1.jpg", stagingFile), stagingFile));
+        assertEquals("outside", Files.readString(outside), "the symlink target must not be overwritten");
     }
 
     @Test

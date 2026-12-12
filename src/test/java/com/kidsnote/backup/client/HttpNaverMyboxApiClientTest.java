@@ -2,6 +2,7 @@ package com.kidsnote.backup.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -26,15 +27,19 @@ import org.junit.jupiter.api.io.TempDir;
 import com.kidsnote.backup.channel.DeliveryException;
 import com.kidsnote.backup.channel.ErrorCategory;
 import com.kidsnote.backup.config.BackupProperties;
+import com.kidsnote.backup.config.HttpClientConfig;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+
+import tools.jackson.databind.ObjectMapper;
 
 /**
  * Unit tests for {@link HttpNaverMyboxApiClient} against a LOCAL
  * {@link HttpServer} stub (zero external network calls): monthly folder
- * lookup/create + caching, the two-step upload (uploadUrl + multipart
- * Filedata), and the AUTH_FAILED / QUOTA_FULL / RETRYABLE error mapping with
- * PAT non-leakage.
+ * lookup/create + per-target caching (C-2), the two-step upload (uploadUrl +
+ * multipart Filedata), 404 cache invalidation, SSRF guard on the upload URL
+ * (H-6), and the AUTH_FAILED / QUOTA_FULL / RETRYABLE error mapping with PAT
+ * non-leakage.
  */
 class HttpNaverMyboxApiClientTest {
 
@@ -47,6 +52,7 @@ class HttpNaverMyboxApiClientTest {
     private ExecutorService executor;
     private String base;
     private HttpNaverMyboxApiClient client;
+    private BackupProperties properties;
 
     private final AtomicInteger listHits = new AtomicInteger();
     private final AtomicInteger createHits = new AtomicInteger();
@@ -61,8 +67,9 @@ class HttpNaverMyboxApiClientTest {
     private volatile int stubListStatus = 200;
     private volatile String stubListBody = "{\"folders\":[]}";
     private volatile int stubCreateStatus = 200;
-    private volatile String stubCreateBody = "{\"folder_id\":\"f-new\"}";
+    private volatile boolean stubCreateIncrements = false;
     private volatile int stubIssueStatus = 200;
+    private volatile String stubIssueBody = null; // null -> default upload_url to local stub
     private volatile int stubUploadStatus = 201;
 
     @BeforeEach
@@ -80,14 +87,16 @@ class HttpNaverMyboxApiClientTest {
             } else {
                 createHits.incrementAndGet();
                 lastCreateBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
-                respond(exchange, stubCreateStatus, "application/json", stubCreateBody.getBytes(StandardCharsets.UTF_8));
+                String folderId = stubCreateIncrements ? "f-created-" + createHits.get() : "f-new";
+                respond(exchange, stubCreateStatus, "application/json",
+                        ("{\"folder_id\":\"" + folderId + "\"}").getBytes(StandardCharsets.UTF_8));
             }
         });
         server.createContext("/v1/drive/files", exchange -> {
             issueHits.incrementAndGet();
             lastAuthHeader.set(exchange.getRequestHeaders().getFirst("Authorization"));
-            respond(exchange, stubIssueStatus, "application/json",
-                    ("{\"upload_url\":\"" + base + "/upload/token-1\"}").getBytes(StandardCharsets.UTF_8));
+            String body = stubIssueBody != null ? stubIssueBody : "{\"upload_url\":\"" + base + "/upload/token-1\"}";
+            respond(exchange, stubIssueStatus, "application/json", body.getBytes(StandardCharsets.UTF_8));
         });
         server.createContext("/upload/", exchange -> {
             uploadHits.incrementAndGet();
@@ -97,13 +106,11 @@ class HttpNaverMyboxApiClientTest {
         });
         server.start();
 
-        BackupProperties properties = new BackupProperties();
+        properties = new BackupProperties();
         properties.setNaverMyboxBaseUrl(base);
-        HttpClient httpClient = HttpClient.newBuilder()
-                .followRedirects(HttpClient.Redirect.NEVER)
-                .connectTimeout(Duration.ofSeconds(5))
-                .build();
-        client = new HttpNaverMyboxApiClient(httpClient, properties);
+        properties.setAllowLocalUrls(true); // local HttpServer stub
+        client = new HttpNaverMyboxApiClient(
+                new HttpClientConfig().externalApiHttpClient(), properties, new ObjectMapper());
     }
 
     @AfterEach
@@ -122,36 +129,82 @@ class HttpNaverMyboxApiClientTest {
     }
 
     @Test
-    void ensureMonthlyFolderFindsExistingFolderAndCachesIt() {
+    void ensureMonthlyFolderFindsExistingFolderAndCachesItPerTarget() {
         stubListBody = "{\"folders\":[{\"folder_id\":\"f-2026-05\",\"name\":\"2026-05\"},"
                 + "{\"folder_id\":\"f-other\",\"name\":\"2026-04\"}]}";
 
-        String folderId = client.ensureMonthlyFolder(PAT, "root-1", "2026-05");
+        String folderId = client.ensureMonthlyFolder(1L, PAT, "root-1", "2026-05");
         assertEquals("f-2026-05", folderId);
         assertEquals("Bearer " + PAT, lastAuthHeader.get());
 
-        // second call must be served from the in-memory cache (no HTTP, and the
-        // cache key must not involve the PAT)
-        String again = client.ensureMonthlyFolder(PAT, "root-1", "2026-05");
+        // second call for the SAME target is served from the cache (no HTTP)
+        String again = client.ensureMonthlyFolder(1L, PAT, "root-1", "2026-05");
         assertEquals("f-2026-05", again);
         assertEquals(1, listHits.get(), "monthly folder must be cached after the first lookup");
     }
 
     @Test
+    void p0_2_twoTargetsSharingRootFolderNeverShareCachedFolder() {
+        // C-2 / P0-2: the cache key includes targetId, so target 2 must NOT get
+        // target 1's cached folder — it performs its own create call.
+        stubListBody = "{\"folders\":[]}"; // nothing exists yet
+        stubCreateIncrements = true;       // each create returns a distinct id
+
+        String target1Folder = client.ensureMonthlyFolder(1L, PAT, "root", "2026-05");
+        String target2Folder = client.ensureMonthlyFolder(2L, PAT, "root", "2026-05");
+
+        assertNotEquals(target1Folder, target2Folder,
+                "same rootFolderId + yearMonth but different targetId must yield different folders");
+        assertEquals(2, createHits.get(), "each target creates (and caches) its own folder");
+        assertEquals(2, listHits.get());
+
+        // and each target's second call is cached independently
+        assertEquals(target1Folder, client.ensureMonthlyFolder(1L, PAT, "root", "2026-05"));
+        assertEquals(target2Folder, client.ensureMonthlyFolder(2L, PAT, "root", "2026-05"));
+        assertEquals(2, listHits.get());
+        assertEquals(2, createHits.get());
+    }
+
+    @Test
+    void clearCacheForcesRefetch() {
+        stubListBody = "{\"folders\":[{\"folder_id\":\"f-2026-05\",\"name\":\"2026-05\"}]}";
+        client.ensureMonthlyFolder(1L, PAT, "root-1", "2026-05");
+        assertEquals(1, listHits.get());
+        client.clearCache();
+        client.ensureMonthlyFolder(1L, PAT, "root-1", "2026-05");
+        assertEquals(2, listHits.get(), "clearCache() must force a fresh lookup");
+    }
+
+    @Test
+    void upload404InvalidatesTheCachedMonthlyFolder() throws IOException {
+        stubListBody = "{\"folders\":[]}";
+        String folderId = client.ensureMonthlyFolder(9L, PAT, "root-9", "2026-06");
+        assertEquals(1, listHits.get());
+        // cached: no new HTTP
+        client.ensureMonthlyFolder(9L, PAT, "root-9", "2026-06");
+        assertEquals(1, listHits.get());
+
+        Path file = tempDir.resolve("p.jpg");
+        Files.write(file, new byte[] {1, 2, 3});
+        stubUploadStatus = 404; // folder vanished server-side
+        assertThrows(DeliveryException.class, () -> client.uploadFile(PAT, folderId, file, "p.jpg"));
+
+        // after the 404 invalidation the next ensureMonthlyFolder hits the API again
+        client.ensureMonthlyFolder(9L, PAT, "root-9", "2026-06");
+        assertEquals(2, listHits.get(), "404 on upload must invalidate the cached folder key");
+    }
+
+    @Test
     void ensureMonthlyFolderCreatesFolderWhenMissing() {
         stubListBody = "{\"folders\":[]}";
-        stubCreateBody = "{\"folder_id\":\"f-created-2026-05\"}";
 
-        String folderId = client.ensureMonthlyFolder(PAT, "root-1", "2026-05");
-        assertEquals("f-created-2026-05", folderId);
+        String folderId = client.ensureMonthlyFolder(1L, PAT, "root-1", "2026-05");
+        assertEquals("f-new", folderId);
         assertEquals(1, listHits.get());
         assertEquals(1, createHits.get());
         assertTrue(lastCreateBody.get().contains("\"name\":\"2026-05\""));
         assertTrue(lastCreateBody.get().contains("\"parent_id\":\"root-1\""));
         assertFalse(lastCreateBody.get().contains(PAT), "PAT must never appear in request bodies we log");
-
-        client.ensureMonthlyFolder(PAT, "root-1", "2026-05");
-        assertEquals(1, createHits.get(), "created folder must be cached too");
     }
 
     @Test
@@ -174,6 +227,25 @@ class HttpNaverMyboxApiClientTest {
     }
 
     @Test
+    void uploadUrlIsGuardedAgainstSsrf() throws IOException {
+        Path file = tempDir.resolve("p.jpg");
+        Files.write(file, new byte[] {1});
+        // API returns an upload_url pointing at the metadata service
+        stubIssueBody = "{\"upload_url\":\"http://169.254.169.254/upload\"}";
+
+        properties.setAllowLocalUrls(false); // production default
+        HttpNaverMyboxApiClient guarded = new HttpNaverMyboxApiClient(
+                new HttpClientConfig().externalApiHttpClient(), properties, new ObjectMapper());
+        // note: the base URL itself is local, but only the upload URL is guarded here
+        int uploadsBefore = uploadHits.get();
+        DeliveryException e = assertThrows(DeliveryException.class,
+                () -> guarded.uploadFile(PAT, "f", file, "p.jpg"));
+        assertEquals(ErrorCategory.RETRYABLE, e.category());
+        assertFalse(e.getMessage().contains("169.254.169.254"), "blocked upload URL must not be echoed");
+        assertEquals(uploadsBefore, uploadHits.get(), "no request must be sent to the blocked upload URL");
+    }
+
+    @Test
     void errorMappingAuthQuotaRetryableAndPatNeverLeaks() throws IOException {
         Path file = tempDir.resolve("p.jpg");
         Files.write(file, new byte[] {1, 2, 3});
@@ -183,7 +255,7 @@ class HttpNaverMyboxApiClientTest {
             stubListStatus = status;
             stubListBody = "{}";
             DeliveryException e = assertThrows(DeliveryException.class,
-                    () -> client.ensureMonthlyFolder(PAT, "root-x", "2030-01"),
+                    () -> client.ensureMonthlyFolder(7L, PAT, "root-x", "2030-01"),
                     "status " + status);
             assertEquals(ErrorCategory.AUTH_FAILED, e.category());
             assertFalse(e.getMessage().contains(PAT));
@@ -191,14 +263,14 @@ class HttpNaverMyboxApiClientTest {
         // 507 -> QUOTA_FULL
         stubListStatus = 507;
         DeliveryException quota = assertThrows(DeliveryException.class,
-                () -> client.ensureMonthlyFolder(PAT, "root-x", "2030-01"));
+                () -> client.ensureMonthlyFolder(7L, PAT, "root-x", "2030-01"));
         assertEquals(ErrorCategory.QUOTA_FULL, quota.category());
         assertFalse(quota.getMessage().contains(PAT));
         // quota-full indicated by the response body as well
         stubListStatus = 400;
         stubListBody = "{\"error\":\"quota exceeded\"}";
         DeliveryException quotaBody = assertThrows(DeliveryException.class,
-                () -> client.ensureMonthlyFolder(PAT, "root-x", "2030-01"));
+                () -> client.ensureMonthlyFolder(7L, PAT, "root-x", "2030-01"));
         assertEquals(ErrorCategory.QUOTA_FULL, quotaBody.category());
         assertFalse(quotaBody.getMessage().contains(PAT));
         // 429 / 5xx -> RETRYABLE
@@ -206,7 +278,7 @@ class HttpNaverMyboxApiClientTest {
             stubListStatus = status;
             stubListBody = "{}";
             DeliveryException e = assertThrows(DeliveryException.class,
-                    () -> client.ensureMonthlyFolder(PAT, "root-x", "2030-01"));
+                    () -> client.ensureMonthlyFolder(7L, PAT, "root-x", "2030-01"));
             assertEquals(ErrorCategory.RETRYABLE, e.category(), "status " + status);
             assertFalse(e.getMessage().contains(PAT));
         }
@@ -229,12 +301,14 @@ class HttpNaverMyboxApiClientTest {
     void networkErrorIsRetryableAndPatFree() throws IOException {
         int deadPort = server.getAddress().getPort();
         server.stop(0); // nothing listens on this port anymore
-        BackupProperties properties = new BackupProperties();
-        properties.setNaverMyboxBaseUrl("http://127.0.0.1:" + deadPort);
+        BackupProperties deadProps = new BackupProperties();
+        deadProps.setNaverMyboxBaseUrl("http://127.0.0.1:" + deadPort);
+        deadProps.setAllowLocalUrls(true);
         HttpNaverMyboxApiClient deadClient = new HttpNaverMyboxApiClient(
-                HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build(), properties);
+                HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build(),
+                deadProps, new ObjectMapper());
         DeliveryException e = assertThrows(DeliveryException.class,
-                () -> deadClient.ensureMonthlyFolder(PAT, "root", "2026-05"));
+                () -> deadClient.ensureMonthlyFolder(1L, PAT, "root", "2026-05"));
         assertEquals(ErrorCategory.RETRYABLE, e.category());
         assertFalse(e.getMessage().contains(PAT));
     }

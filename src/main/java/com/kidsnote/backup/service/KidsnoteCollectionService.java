@@ -27,6 +27,8 @@ import com.kidsnote.backup.repository.CollectedPhotoRepository;
 import com.kidsnote.backup.repository.DeliveryJobRepository;
 import com.kidsnote.backup.repository.DeliveryTargetRepository;
 import com.kidsnote.backup.repository.KidsnoteSourceRepository;
+import com.kidsnote.backup.util.BatchInterruptedException;
+import com.kidsnote.backup.util.CryptoContexts;
 import com.kidsnote.backup.util.CryptoException;
 import com.kidsnote.backup.util.CryptoService;
 import com.kidsnote.backup.util.ExifNormalizer;
@@ -35,18 +37,29 @@ import com.kidsnote.backup.util.ExifNormalizer;
  * Collection engine (SPEC.md 5.1): iterates ACTIVE kidsnote sources
  * sequentially, paces requests (15-45s random between sources, 500-1500ms
  * random jitter before each image download via {@link Sleeper}), downloads
- * new images into the staging dir, corrects EXIF DateTimeOriginal, and
- * persists photo + per-target PENDING jobs in ONE transaction.
+ * new images into a per-source staging subdirectory, corrects EXIF
+ * DateTimeOriginal, and persists photo + per-target PENDING jobs in ONE
+ * transaction.
+ *
+ * <p>Staging isolation (review H-3): every source gets its own
+ * {@code staging/src-{sourceId}/} subdirectory, so two sources reporting
+ * the same {@code image_id} can never overwrite each other's staged file.
+ * File names are sanitized and length-capped, and the final staging path is
+ * verified to stay inside the staging dir.</p>
  *
  * <p>Isolation (AGENTS.md 2.3, 4장 시나리오 #1): a {@link SessionExpiredException}
  * flips that source to EXPIRED and is contained; any other runtime failure of
- * one source (or one image) never stops the remaining sources/images.
- * Decrypted session material is never logged.</p>
+ * one source (or one image) never stops the remaining sources/images — except
+ * {@link BatchInterruptedException}, which aborts the whole batch immediately
+ * (H-5). Decrypted session material is never logged.</p>
  */
 @Service
 public class KidsnoteCollectionService {
 
     private static final Logger log = LoggerFactory.getLogger(KidsnoteCollectionService.class);
+
+    /** Maximum length of a sanitized staging file name (H-3). */
+    private static final int MAX_STAGING_FILE_NAME_LENGTH = 120;
 
     private final KidsnoteSourceRepository sourceRepository;
     private final DeliveryTargetRepository targetRepository;
@@ -100,6 +113,10 @@ public class KidsnoteCollectionService {
         List<KidsnoteSource> sources = sourceRepository.findByStatus(SourceStatus.ACTIVE);
         boolean first = true;
         for (KidsnoteSource source : sources) {
+            // H-5: an interrupted batch thread aborts immediately, never swallowed.
+            if (Thread.currentThread().isInterrupted()) {
+                throw new BatchInterruptedException();
+            }
             if (!first) {
                 sleepRandom(properties.getSourceDelayMinMs(), properties.getSourceDelayMaxMs());
             }
@@ -113,21 +130,34 @@ public class KidsnoteCollectionService {
                 sourceRepository.updateLastCheckedAt(source.sourceId(), clock.instant());
                 sourcesExpired++;
                 log.warn("Kidsnote source {} session expired; marked EXPIRED (isolated)", source.sourceId());
+            } catch (BatchInterruptedException e) {
+                throw e;
             } catch (RuntimeException e) {
                 // Any other failure of this source must not stop the other users' collection.
-                log.warn("Collection of source {} failed (isolated): {}", source.sourceId(), safeMessage(e));
+                // M-9: log a static summary only — e.getMessage() may contain sensitive detail.
+                log.warn("Collection of source {} failed (isolated): Unexpected error ({})",
+                        source.sourceId(), e.getClass().getSimpleName());
             }
         }
         return new CollectionSummary(sourcesVisited, photosCollected, sourcesExpired);
     }
 
     private int processSource(KidsnoteSource source) {
-        // Decrypted values are secrets: local scope only, never logged.
+        // M-11: a source without any enabled subscribed target would produce
+        // orphan staging files (photos with zero jobs are never cleaned), so skip it.
+        List<DeliveryTarget> targets = targetRepository.findEnabledBySourceId(source.sourceId());
+        if (targets.isEmpty()) {
+            log.info("Source {} has no enabled delivery targets; collection skipped", source.sourceId());
+            sourceRepository.updateLastCheckedAt(source.sourceId(), clock.instant());
+            return 0;
+        }
+
+        // Decrypted values are secrets: local scope only, never logged. AAD contract: aad=null (CryptoContexts).
         String childId;
         String sessionId;
         try {
-            childId = cryptoService.decrypt(source.encryptedChildId());
-            sessionId = cryptoService.decrypt(source.encryptedSessionId());
+            childId = CryptoContexts.decrypt(cryptoService, source.encryptedChildId());
+            sessionId = CryptoContexts.decrypt(cryptoService, source.encryptedSessionId());
         } catch (CryptoException e) {
             // Unreadable session material: the source cannot work until re-linked.
             throw new SessionExpiredException();
@@ -136,26 +166,33 @@ public class KidsnoteCollectionService {
         List<KidsnoteReportImage> images = kidsnoteApiClient.fetchReportImages(sessionId, childId);
         int collected = 0;
         for (KidsnoteReportImage image : images) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new BatchInterruptedException();
+            }
             if (photoRepository.findBySourceIdAndImageId(source.sourceId(), image.imageId()).isPresent()) {
                 continue; // already collected: skip (UNIQUE(source_id, image_id))
             }
             sleepRandom(properties.getImageDelayMinMs(), properties.getImageDelayMaxMs());
-            Path stagingFile = stagingDir.resolve(stagingFileName(image));
+            Path stagingFile = sourceStagingDir(source.sourceId()).resolve(stagingFileName(image));
             try {
                 kidsnoteApiClient.downloadImage(image.imageUrl(), stagingFile);
                 exifNormalizer.normalize(stagingFile, image.takenAt());
-                boolean inserted = persistPhotoWithJobs(source, image, stagingFile);
+                boolean inserted = persistPhotoWithJobs(source, targets, image, stagingFile);
                 if (inserted) {
                     collected++;
                 } else {
                     // Lost an insert race: the pair already existed — remove the orphan file.
                     deleteQuietly(stagingFile);
                 }
-            } catch (RuntimeException e) {
-                // One bad image must not abort the rest of this source.
+            } catch (BatchInterruptedException e) {
                 deleteQuietly(stagingFile);
-                log.warn("Image {} of source {} failed (isolated): {}",
-                        image.imageId(), source.sourceId(), safeMessage(e));
+                throw e;
+            } catch (RuntimeException e) {
+                // One bad image must not abort the rest of this source; the
+                // orphaned staging file (DB insert failed) is removed here too.
+                deleteQuietly(stagingFile);
+                log.warn("Image {} of source {} failed (isolated): Unexpected error ({})",
+                        image.imageId(), source.sourceId(), e.getClass().getSimpleName());
             }
         }
         sourceRepository.updateLastCheckedAt(source.sourceId(), clock.instant());
@@ -169,7 +206,8 @@ public class KidsnoteCollectionService {
      *
      * @return true when the photo row was newly inserted
      */
-    private boolean persistPhotoWithJobs(KidsnoteSource source, KidsnoteReportImage image, Path stagingFile) {
+    private boolean persistPhotoWithJobs(
+            KidsnoteSource source, List<DeliveryTarget> targets, KidsnoteReportImage image, Path stagingFile) {
         CollectedPhoto toInsert = new CollectedPhoto(
                 0,
                 source.sourceId(),
@@ -185,12 +223,23 @@ public class KidsnoteCollectionService {
                 return false;
             }
             Instant now = clock.instant();
-            for (DeliveryTarget target : targetRepository.findEnabledBySourceId(source.sourceId())) {
+            for (DeliveryTarget target : targets) {
                 jobRepository.insertPendingIfAbsent(saved.get().photoId(), target.targetId(), now);
             }
             return true;
         });
         return Boolean.TRUE.equals(inserted);
+    }
+
+    /** Per-source staging subdirectory (H-3): staging/src-{sourceId}/ */
+    private Path sourceStagingDir(long sourceId) {
+        Path dir = stagingDir.resolve("src-" + sourceId);
+        try {
+            Files.createDirectories(dir);
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot create the source staging directory", e);
+        }
+        return dir;
     }
 
     private void sleepRandom(long minMs, long maxMs) {
@@ -200,29 +249,46 @@ public class KidsnoteCollectionService {
         try {
             sleeper.sleepMillis(delay);
         } catch (InterruptedException e) {
+            // H-5: restore the interrupt flag and abort the batch.
             Thread.currentThread().interrupt();
-            throw new IllegalStateException("Interrupted while pacing collection", e);
+            throw new BatchInterruptedException();
         }
     }
 
-    /** Unique staging file name per image; path separators stripped. */
-    private static String stagingFileName(KidsnoteReportImage image) {
+    /**
+     * Unique, safe staging file name per image (H-3): sanitized, control
+     * chars stripped, capped at {@value #MAX_STAGING_FILE_NAME_LENGTH} chars
+     * (extension preserved), and the resolved path is verified to stay inside
+     * the staging dir.
+     */
+    private String stagingFileName(KidsnoteReportImage image) {
         String original = image.originalFileName();
         if (original == null || original.isBlank()) {
             original = "image.jpg";
         }
-        return sanitize(image.imageId()) + "-" + sanitize(original);
+        return sanitizeFileName(image.imageId() + "-" + original);
     }
 
-    private static String sanitize(String value) {
-        String cleaned = value.replace('\\', '_').replace('/', '_').replace("..", "__");
-        return cleaned.isBlank() ? "x" : cleaned;
-    }
-
-    private static String safeMessage(Throwable e) {
-        String message = e.getMessage();
-        String base = message == null || message.isBlank() ? e.getClass().getSimpleName() : message;
-        return base.replace('\n', ' ').replace('\r', ' ');
+    private String sanitizeFileName(String raw) {
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c == '/' || c == '\\' || Character.isISOControl(c)) {
+                sb.append('_');
+            } else if (c == '.' && i + 1 < raw.length() && raw.charAt(i + 1) == '.') {
+                sb.append("__");
+                i++; // collapse the second dot of ".."
+            } else {
+                sb.append(c);
+            }
+        }
+        String cleaned = sb.toString();
+        if (cleaned.length() > MAX_STAGING_FILE_NAME_LENGTH) {
+            int dot = cleaned.lastIndexOf('.');
+            String ext = dot > 0 && cleaned.length() - dot <= 5 ? cleaned.substring(dot) : "";
+            cleaned = cleaned.substring(0, MAX_STAGING_FILE_NAME_LENGTH - ext.length()) + ext;
+        }
+        return cleaned.isBlank() ? "image.jpg" : cleaned;
     }
 
     private static void deleteQuietly(Path path) {

@@ -15,21 +15,29 @@ import org.apache.commons.imaging.common.ImageMetadata;
 import org.apache.commons.imaging.formats.jpeg.JpegImageMetadata;
 import org.apache.commons.imaging.formats.tiff.TiffField;
 import org.apache.commons.imaging.formats.tiff.constants.ExifTagConstants;
+import org.apache.commons.imaging.formats.tiff.constants.TiffDirectoryType;
+import org.apache.commons.imaging.formats.tiff.taginfos.TagInfoAscii;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import com.kidsnote.backup.config.BackupProperties;
+
 /**
- * Unit tests for {@link ExifNormalizer}: writing EXIF DateTimeOriginal in
- * KST ("yyyy:MM:dd HH:mm:ss") via Apache Commons Imaging, and safe pass-
- * through of non-JPEG / corrupt files (collection must never fail over EXIF).
+ * Unit tests for {@link ExifNormalizer}: writing EXIF DateTimeOriginal (KST,
+ * "yyyy:MM:dd HH:mm:ss") plus OffsetTimeOriginal ("+09:00") via Apache Commons
+ * Imaging, and safe pass-through of non-JPEG / corrupt files (collection must
+ * never fail over EXIF).
  */
 class ExifNormalizerTest {
+
+    private static final TagInfoAscii OFFSET_TIME_ORIGINAL =
+            new TagInfoAscii("OffsetTimeOriginal", 0x9011, 7, TiffDirectoryType.EXIF_DIRECTORY_EXIF_IFD);
 
     @TempDir
     Path tempDir;
 
-    private final ExifNormalizer normalizer = new ExifNormalizer();
+    private final ExifNormalizer normalizer = new ExifNormalizer(new BackupProperties());
 
     @BeforeAll
     static void headless() {
@@ -37,7 +45,7 @@ class ExifNormalizerTest {
     }
 
     @Test
-    void writesDateTimeOriginalInKstFormat() throws Exception {
+    void writesDateTimeOriginalAndOffsetTimeInKst() throws Exception {
         Path jpg = tempDir.resolve("photo.jpg");
         writeMinimalJpeg(jpg);
         assertNull(readDateTimeOriginal(jpg), "fresh JPEG has no DateTimeOriginal yet");
@@ -46,6 +54,7 @@ class ExifNormalizerTest {
         boolean applied = normalizer.normalize(jpg, Instant.parse("2026-05-20T06:30:00Z"));
         assertTrue(applied);
         assertEquals("2026:05:20 15:30:00", readDateTimeOriginal(jpg));
+        assertEquals("+09:00", readOffsetTimeOriginal(jpg), "OffsetTimeOriginal must pin the KST offset");
 
         // re-normalizing overwrites the previous value (KST boundary: 15:04:05Z == next day 00:04:05 KST)
         assertTrue(normalizer.normalize(jpg, Instant.parse("2026-01-02T15:04:05Z")));
@@ -89,17 +98,30 @@ class ExifNormalizerTest {
     }
 
     private static String readDateTimeOriginal(Path file) throws Exception {
+        JpegImageMetadata jpeg = asJpeg(file);
+        if (jpeg == null || jpeg.getExif() == null) {
+            return null;
+        }
+        TiffField field = jpeg.findExifValueWithExactMatch(ExifTagConstants.EXIF_TAG_DATE_TIME_ORIGINAL);
+        return field == null ? null : field.getStringValue().trim();
+    }
+
+    private static String readOffsetTimeOriginal(Path file) throws Exception {
+        JpegImageMetadata jpeg = asJpeg(file);
+        if (jpeg == null || jpeg.getExif() == null) {
+            return null;
+        }
+        TiffField field = jpeg.findExifValueWithExactMatch(OFFSET_TIME_ORIGINAL);
+        return field == null ? null : field.getStringValue().trim();
+    }
+
+    private static JpegImageMetadata asJpeg(Path file) throws Exception {
         ImageMetadata metadata = Imaging.getMetadata(file.toFile());
         // commons-imaging alpha6 returns null when the JPEG has no metadata at all
         if (metadata == null) {
             return null;
         }
         assertTrue(metadata instanceof JpegImageMetadata, "expected JPEG metadata");
-        JpegImageMetadata jpeg = (JpegImageMetadata) metadata;
-        if (jpeg.getExif() == null) {
-            return null;
-        }
-        TiffField field = jpeg.findExifValueWithExactMatch(ExifTagConstants.EXIF_TAG_DATE_TIME_ORIGINAL);
-        return field == null ? null : field.getStringValue().trim();
+        return (JpegImageMetadata) metadata;
     }
 }

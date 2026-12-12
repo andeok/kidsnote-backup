@@ -38,3 +38,9 @@ app:
     max-retry-count: 10
     # Set to false in tests so no @Scheduled batch fires during test runs.
     scheduling-enabled: true
+    # SSRF guard for external download/upload URLs: production only allows
+    # https URLs resolving to public addresses (loopback/private/link-local/
+    # multicast are blocked). Unit tests with a local HttpServer override to true.
+    allow-local-urls: ${APP_ALLOW_LOCAL_URLS:false}
+    # Maximum accepted size of one downloaded image (bytes).
+    max-download-bytes: ${APP_MAX_DOWNLOAD_BYTES:52428800}

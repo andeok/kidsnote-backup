@@ -1,5 +1,7 @@
 package com.kidsnote.backup.util;
 
+import java.io.BufferedOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -13,11 +15,15 @@ import org.apache.commons.imaging.common.ImageMetadata;
 import org.apache.commons.imaging.formats.jpeg.JpegImageMetadata;
 import org.apache.commons.imaging.formats.jpeg.exif.ExifRewriter;
 import org.apache.commons.imaging.formats.tiff.constants.ExifTagConstants;
+import org.apache.commons.imaging.formats.tiff.constants.TiffDirectoryType;
+import org.apache.commons.imaging.formats.tiff.taginfos.TagInfoAscii;
 import org.apache.commons.imaging.formats.tiff.write.TiffOutputDirectory;
 import org.apache.commons.imaging.formats.tiff.write.TiffOutputSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
+
+import com.kidsnote.backup.config.BackupProperties;
 
 /**
  * EXIF {@code DateTimeOriginal} correction (SPEC.md 5.1): the photos arrive
@@ -28,6 +34,18 @@ import org.springframework.stereotype.Component;
  * is first written to a temporary sibling file and only then moved over the
  * original with {@code ATOMIC_MOVE + REPLACE_EXISTING}; on any failure the
  * original file is preserved and the temp file is removed.</p>
+ *
+ * <p>1GB-RAM friendly (review M-7): the file is never loaded into memory as a
+ * whole — only the first 3 bytes are read for the JPEG magic check, metadata
+ * is read from the {@code File}, and the rewrite streams
+ * {@code file -> temp -> original}. Files larger than
+ * {@code app.backup.max-download-bytes} are skipped.</p>
+ *
+ * <p>Besides {@code DateTimeOriginal} ("yyyy:MM:dd HH:mm:ss", KST) the
+ * {@code OffsetTimeOriginal} tag ("+09:00") is written as well, so UTC-based
+ * readers do not misinterpret the local time by 9 hours. (alpha6's
+ * {@code ExifTagConstants} has no constant for tag 0x9011, so the TagInfo is
+ * declared here.)</p>
  *
  * <p>Non-JPEG files (PNG/WebP/...) or unparsable EXIF never fail the
  * collection: a warning is logged and the file is passed through unchanged.</p>
@@ -42,13 +60,25 @@ public class ExifNormalizer {
     private static final DateTimeFormatter EXIF_DATE_TIME =
             DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss").withZone(KST);
 
+    /** OffsetTimeOriginal (tag 0x9011, ASCII, length 7 incl. NUL): "+09:00". */
+    private static final TagInfoAscii OFFSET_TIME_ORIGINAL =
+            new TagInfoAscii("OffsetTimeOriginal", 0x9011, 7, TiffDirectoryType.EXIF_DIRECTORY_EXIF_IFD);
+    private static final String KST_OFFSET = "+09:00";
+
+    private final long maxFileBytes;
+
+    public ExifNormalizer(BackupProperties properties) {
+        this.maxFileBytes = properties.getMaxDownloadBytes();
+    }
+
     /**
-     * Rewrites the EXIF DateTimeOriginal of {@code file} to {@code takenAt}
-     * formatted in Asia/Seoul.
+     * Rewrites the EXIF DateTimeOriginal (+ OffsetTimeOriginal) of {@code file}
+     * to {@code takenAt} formatted in Asia/Seoul.
      *
      * @return {@code true} when the file was rewritten; {@code false} when
-     *         the file is not a JPEG, has unparsable EXIF, or the rewrite
-     *         failed (in all {@code false} cases the original bytes are kept)
+     *         the file is not a JPEG, is too large, has unparsable EXIF, or
+     *         the rewrite failed (in all {@code false} cases the original
+     *         bytes are kept)
      */
     public boolean normalize(Path file, Instant takenAt) {
         if (file == null || takenAt == null || !Files.isRegularFile(file)) {
@@ -56,15 +86,18 @@ public class ExifNormalizer {
         }
         Path tmp = null;
         try {
-            byte[] bytes = Files.readAllBytes(file);
-            if (!isJpeg(bytes)) {
+            if (Files.size(file) > maxFileBytes) {
+                log.warn("EXIF normalize skipped (file exceeds the size limit): {}", file.getFileName());
+                return false;
+            }
+            if (!isJpeg(file)) {
                 log.warn("EXIF normalize skipped (not a JPEG): {}", file.getFileName());
                 return false;
             }
             String dateTimeOriginal = EXIF_DATE_TIME.format(takenAt);
 
+            ImageMetadata metadata = Imaging.getMetadata(file.toFile());
             TiffOutputSet outputSet;
-            ImageMetadata metadata = Imaging.getMetadata(bytes);
             if (metadata instanceof JpegImageMetadata jpegMetadata && jpegMetadata.getExif() != null) {
                 outputSet = jpegMetadata.getExif().getOutputSet();
             } else {
@@ -73,10 +106,12 @@ public class ExifNormalizer {
             TiffOutputDirectory exifDirectory = outputSet.getOrCreateExifDirectory();
             exifDirectory.removeField(ExifTagConstants.EXIF_TAG_DATE_TIME_ORIGINAL);
             exifDirectory.add(ExifTagConstants.EXIF_TAG_DATE_TIME_ORIGINAL, dateTimeOriginal);
+            exifDirectory.removeField(OFFSET_TIME_ORIGINAL);
+            exifDirectory.add(OFFSET_TIME_ORIGINAL, KST_OFFSET);
 
             tmp = file.resolveSibling(file.getFileName() + ".exif.tmp");
-            try (OutputStream os = Files.newOutputStream(tmp)) {
-                new ExifRewriter().updateExifMetadataLossless(bytes, os, outputSet);
+            try (OutputStream os = new BufferedOutputStream(Files.newOutputStream(tmp))) {
+                new ExifRewriter().updateExifMetadataLossless(file.toFile(), os, outputSet);
             }
             Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             return true;
@@ -95,10 +130,13 @@ public class ExifNormalizer {
         }
     }
 
-    private static boolean isJpeg(byte[] bytes) {
-        return bytes.length > 3
-                && (bytes[0] & 0xFF) == 0xFF
-                && (bytes[1] & 0xFF) == 0xD8
-                && (bytes[2] & 0xFF) == 0xFF;
+    /** Reads only the first 3 bytes: JPEG magic is FF D8 FF. */
+    private static boolean isJpeg(Path file) throws java.io.IOException {
+        try (InputStream in = Files.newInputStream(file)) {
+            int b0 = in.read();
+            int b1 = in.read();
+            int b2 = in.read();
+            return b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF;
+        }
     }
 }

@@ -1,6 +1,7 @@
 package com.kidsnote.backup.channel;
 
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -19,8 +20,10 @@ import tools.jackson.databind.ObjectMapper;
  * NAVER_MYBOX channel (SPEC.md 5.2): parses {@code pat}/{@code rootFolderId}
  * from the decrypted target config, resolves (or creates) the
  * {@code yyyy-MM} monthly folder in Asia/Seoul based on the photo's
- * {@code takenAt} (falling back to {@code createdAt}), and uploads the staged
- * file.
+ * {@code takenAt} (falling back to {@code createdAt}, then to the current
+ * clock time — review L-12), and uploads the staged file. The monthly folder
+ * lookup is scoped by {@code target.targetId()} so two targets sharing a root
+ * folder never share a cached folder (review C-2).
  *
  * <p>SECURITY (AGENTS.md 1.1): the decrypted config (containing the PAT) is
  * never logged and never embedded in exceptions; a missing/unreadable
@@ -29,14 +32,17 @@ import tools.jackson.databind.ObjectMapper;
 @Component
 public class NaverMyboxHandler implements DeliveryChannelHandler {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final ZoneId KST = ZoneId.of("Asia/Seoul");
     private static final DateTimeFormatter YEAR_MONTH = DateTimeFormatter.ofPattern("yyyy-MM").withZone(KST);
 
     private final NaverMyboxApiClient myboxApiClient;
+    private final ObjectMapper objectMapper;
+    private final Clock clock;
 
-    public NaverMyboxHandler(NaverMyboxApiClient myboxApiClient) {
+    public NaverMyboxHandler(NaverMyboxApiClient myboxApiClient, ObjectMapper objectMapper, Clock clock) {
         this.myboxApiClient = myboxApiClient;
+        this.objectMapper = objectMapper;
+        this.clock = clock;
     }
 
     @Override
@@ -54,9 +60,12 @@ public class NaverMyboxHandler implements DeliveryChannelHandler {
                     "Naver MYBOX target config is missing required fields");
         }
 
-        Instant takenAt = photo.takenAt() != null ? photo.takenAt() : photo.createdAt();
+        // L-12: takenAt -> createdAt -> clock fallback so the month is never null.
+        Instant takenAt = photo.takenAt() != null ? photo.takenAt()
+                : photo.createdAt() != null ? photo.createdAt()
+                : clock.instant();
         String yearMonth = YEAR_MONTH.format(takenAt);
-        String folderId = myboxApiClient.ensureMonthlyFolder(pat, rootFolderId, yearMonth);
+        String folderId = myboxApiClient.ensureMonthlyFolder(target.targetId(), pat, rootFolderId, yearMonth);
 
         String fileName = photo.fileName() != null && !photo.fileName().isBlank()
                 ? photo.fileName()
@@ -64,9 +73,9 @@ public class NaverMyboxHandler implements DeliveryChannelHandler {
         myboxApiClient.uploadFile(pat, folderId, stagingFile, fileName);
     }
 
-    private static JsonNode parseConfig(String decryptedConfigJson) {
+    private JsonNode parseConfig(String decryptedConfigJson) {
         try {
-            JsonNode node = MAPPER.readTree(decryptedConfigJson);
+            JsonNode node = objectMapper.readTree(decryptedConfigJson);
             if (node == null || !node.isObject()) {
                 throw new IllegalArgumentException("not an object");
             }

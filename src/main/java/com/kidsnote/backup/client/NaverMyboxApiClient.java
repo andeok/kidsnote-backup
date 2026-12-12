@@ -16,11 +16,13 @@ public interface NaverMyboxApiClient {
 
     /**
      * Returns the folder id of the {@code yyyy-MM} monthly folder below
-     * {@code rootFolderId}, creating it when absent. Results are cached in
-     * memory keyed by {@code rootFolderId + ":" + yearMonth} — the PAT is
-     * deliberately NOT part of the cache key.
+     * {@code rootFolderId} for the given delivery target, creating it when
+     * absent. Results are cached in memory keyed by
+     * {@code targetId + ":" + rootFolderId + ":" + yearMonth} so that two
+     * targets sharing a root folder never share a cached folder (review C-2);
+     * the PAT is deliberately NOT part of the cache key.
      */
-    String ensureMonthlyFolder(String pat, String rootFolderId, String yearMonth);
+    String ensureMonthlyFolder(long targetId, String pat, String rootFolderId, String yearMonth);
 
     /**
      * Uploads one file: first obtains a one-time {@code uploadUrl} via
@@ -28,4 +30,7 @@ public interface NaverMyboxApiClient {
      * {@code multipart/form-data} field {@code Filedata} to that URL.
      */
     void uploadFile(String pat, String folderId, Path file, String fileName);
+
+    /** Clears the in-memory monthly folder cache (e.g. after a 404 invalidation or in tests). */
+    void clearCache();
 }

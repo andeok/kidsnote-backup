@@ -20,6 +20,8 @@ import org.springframework.stereotype.Component;
 import com.kidsnote.backup.channel.DeliveryException;
 import com.kidsnote.backup.channel.ErrorCategory;
 import com.kidsnote.backup.config.BackupProperties;
+import com.kidsnote.backup.util.BatchInterruptedException;
+import com.kidsnote.backup.util.UrlSafety;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -27,7 +29,18 @@ import tools.jackson.databind.node.ObjectNode;
 
 /**
  * {@link HttpClient}-based {@link NaverMyboxApiClient} using the injected
- * {@code externalApiHttpClient} ({@code Redirect.NEVER}, no cookies).
+ * {@code externalApiHttpClient} ({@code Redirect.NEVER}, stateless, no cookies).
+ *
+ * <p>Monthly folder cache is keyed by {@code targetId + ":" + rootFolderId +
+ * ":" + yearMonth} (review C-2): two delivery targets sharing one root folder
+ * never share a cached folder id, and the PAT is never part of the key. The
+ * cache is capped ({@value #MAX_CACHE_ENTRIES}); when the cap is reached the
+ * whole map is cleared (simplest safe eviction for a tiny map), and
+ * {@link #clearCache()} is exposed for explicit invalidation. A 404 during
+ * upload invalidates the cached entries pointing at that folder.</p>
+ *
+ * <p>SSRF guard (review H-6): the one-time {@code upload_url} returned by
+ * the API is validated by {@link UrlSafety} before any request is issued.</p>
  *
  * <p>JSON contract (stubbed in tests):
  * <ul>
@@ -41,33 +54,45 @@ import tools.jackson.databind.node.ObjectNode;
  * {@code Authorization: Bearer}; it is never logged, never embedded in an
  * exception message, and never used as a cache key. Error mapping:
  * 401/403 -> AUTH_FAILED, 507 or a quota-full body -> QUOTA_FULL,
- * 429/5xx/network/other -> RETRYABLE.</p>
+ * 429/5xx/404/network/other -> RETRYABLE.</p>
  */
 @Component
 public class HttpNaverMyboxApiClient implements NaverMyboxApiClient {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    /** Upper bound of the in-memory monthly folder cache (review C-2). */
+    static final int MAX_CACHE_ENTRIES = 1_000;
+
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
 
     private final HttpClient httpClient;
     private final String baseUrl;
+    private final ObjectMapper objectMapper;
+    private final boolean allowLocalUrls;
 
-    /** Cache key is rootFolderId + ":" + yearMonth — the PAT is NEVER part of it. */
+    /** Cache key is targetId + ":" + rootFolderId + ":" + yearMonth — the PAT is NEVER part of it. */
     private final Map<String, String> monthlyFolderCache = new ConcurrentHashMap<>();
 
     public HttpNaverMyboxApiClient(
             @Qualifier("externalApiHttpClient") HttpClient externalApiHttpClient,
-            BackupProperties properties) {
+            BackupProperties properties,
+            ObjectMapper objectMapper) {
         this.httpClient = externalApiHttpClient;
         String configured = properties.getNaverMyboxBaseUrl();
         this.baseUrl = configured.endsWith("/")
                 ? configured.substring(0, configured.length() - 1)
                 : configured;
+        this.objectMapper = objectMapper;
+        this.allowLocalUrls = properties.isAllowLocalUrls();
     }
 
     @Override
-    public String ensureMonthlyFolder(String pat, String rootFolderId, String yearMonth) {
-        String cacheKey = rootFolderId + ":" + yearMonth;
+    public void clearCache() {
+        monthlyFolderCache.clear();
+    }
+
+    @Override
+    public String ensureMonthlyFolder(long targetId, String pat, String rootFolderId, String yearMonth) {
+        String cacheKey = targetId + ":" + rootFolderId + ":" + yearMonth;
         String cached = monthlyFolderCache.get(cacheKey);
         if (cached != null) {
             return cached;
@@ -84,7 +109,7 @@ public class HttpNaverMyboxApiClient implements NaverMyboxApiClient {
                     if (yearMonth.equals(name)) {
                         String folderId = textOrNull(folder, "folder_id");
                         if (folderId != null && !folderId.isBlank()) {
-                            monthlyFolderCache.put(cacheKey, folderId);
+                            putCache(cacheKey, folderId);
                             return folderId;
                         }
                     }
@@ -95,7 +120,7 @@ public class HttpNaverMyboxApiClient implements NaverMyboxApiClient {
         }
 
         // 2) create the monthly folder
-        ObjectNode createBody = MAPPER.createObjectNode();
+        ObjectNode createBody = objectMapper.createObjectNode();
         createBody.put("parent_id", rootFolderId);
         createBody.put("name", yearMonth);
         HttpResponse<String> createResponse = sendJson("POST",
@@ -107,14 +132,14 @@ public class HttpNaverMyboxApiClient implements NaverMyboxApiClient {
         if (folderId == null || folderId.isBlank()) {
             throw new DeliveryException(ErrorCategory.RETRYABLE, "Naver MYBOX folder creation returned no folder id");
         }
-        monthlyFolderCache.put(cacheKey, folderId);
+        putCache(cacheKey, folderId);
         return folderId;
     }
 
     @Override
     public void uploadFile(String pat, String folderId, Path file, String fileName) {
         // 1) request a one-time upload URL
-        ObjectNode requestBody = MAPPER.createObjectNode();
+        ObjectNode requestBody = objectMapper.createObjectNode();
         requestBody.put("folder_id", folderId);
         requestBody.put("file_name", fileName);
         HttpResponse<String> issueResponse = sendJson("POST",
@@ -128,10 +153,17 @@ public class HttpNaverMyboxApiClient implements NaverMyboxApiClient {
         }
 
         // 2) multipart/form-data upload with the Filedata field (SPEC.md 5.2)
+        URI uploadUri;
+        try {
+            uploadUri = URI.create(uploadUrl);
+            UrlSafety.requireAllowed(uploadUri, allowLocalUrls); // H-6 SSRF guard on the API-supplied URL
+        } catch (IllegalArgumentException e) {
+            throw new DeliveryException(ErrorCategory.RETRYABLE, e.getMessage());
+        }
         String boundary = "----kidsnote-" + UUID.randomUUID().toString().replace("-", "");
         HttpRequest uploadRequest;
         try {
-            uploadRequest = HttpRequest.newBuilder(URI.create(uploadUrl))
+            uploadRequest = HttpRequest.newBuilder(uploadUri)
                     .timeout(REQUEST_TIMEOUT)
                     .header("Content-Type", "multipart/form-data; boundary=" + boundary)
                     .POST(multipartPublisher(boundary, sanitizeFileName(fileName), file))
@@ -143,12 +175,24 @@ public class HttpNaverMyboxApiClient implements NaverMyboxApiClient {
         }
         HttpResponse<String> uploadResponse = sendRaw(uploadRequest);
         int status = uploadResponse.statusCode();
+        if (status == 404) {
+            // The cached monthly folder no longer exists server-side: invalidate it (C-2).
+            monthlyFolderCache.entrySet().removeIf(entry -> entry.getValue().equals(folderId));
+        }
         if (status != 200 && status != 201) {
             throw mapError(status, uploadResponse.body());
         }
     }
 
     // ---------- helpers ----------
+
+    private void putCache(String key, String folderId) {
+        if (monthlyFolderCache.size() >= MAX_CACHE_ENTRIES) {
+            // Simple safe eviction for a tiny map: drop everything and rebuild lazily.
+            monthlyFolderCache.clear();
+        }
+        monthlyFolderCache.put(key, folderId);
+    }
 
     private HttpResponse<String> sendJson(String method, String url, String pat, String jsonBody) {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url))
@@ -168,8 +212,9 @@ public class HttpNaverMyboxApiClient implements NaverMyboxApiClient {
         try {
             return httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         } catch (InterruptedException e) {
+            // H-5: restore the flag and abort the batch immediately.
             Thread.currentThread().interrupt();
-            throw new DeliveryException(ErrorCategory.RETRYABLE, "Naver MYBOX request was interrupted");
+            throw new BatchInterruptedException();
         } catch (IOException e) {
             // Do NOT propagate the cause: IOExceptions can embed the (signed) request URI.
             throw new DeliveryException(ErrorCategory.RETRYABLE, "Naver MYBOX request failed (network error)");
@@ -186,7 +231,7 @@ public class HttpNaverMyboxApiClient implements NaverMyboxApiClient {
             return new DeliveryException(ErrorCategory.QUOTA_FULL,
                     "Naver MYBOX storage quota is full (status " + status + ")");
         }
-        // 429, 5xx and everything else: retryable
+        // 429, 5xx, 404 and everything else: retryable
         return new DeliveryException(ErrorCategory.RETRYABLE,
                 "Naver MYBOX request failed (status " + status + ")");
     }
@@ -203,25 +248,26 @@ public class HttpNaverMyboxApiClient implements NaverMyboxApiClient {
                 HttpRequest.BodyPublishers.ofByteArray(suffix));
     }
 
+    /** Multipart header injection defense (L-12): strip quotes, CR/LF and control chars from the filename. */
     private static String sanitizeFileName(String fileName) {
-        return fileName.replace("\"", "'").replace("\r", "").replace("\n", "");
+        return fileName.replace("\"", "'").replaceAll("\\p{Cntrl}", "");
     }
 
     private static String encode(String value) {
         return URLEncoder.encode(value, StandardCharsets.UTF_8);
     }
 
-    private static JsonNode parseJson(String body) {
+    private JsonNode parseJson(String body) {
         try {
-            return MAPPER.readTree(body);
+            return objectMapper.readTree(body);
         } catch (Exception e) {
             throw new DeliveryException(ErrorCategory.RETRYABLE, "Naver MYBOX returned malformed JSON");
         }
     }
 
-    private static String writeJson(ObjectNode node) {
+    private String writeJson(ObjectNode node) {
         try {
-            return MAPPER.writeValueAsString(node);
+            return objectMapper.writeValueAsString(node);
         } catch (Exception e) {
             throw new DeliveryException(ErrorCategory.RETRYABLE, "Naver MYBOX request body could not be serialized");
         }

@@ -21,11 +21,14 @@ import com.kidsnote.backup.channel.DeliveryException;
 import com.kidsnote.backup.config.BackupProperties;
 import com.kidsnote.backup.domain.CollectedPhoto;
 import com.kidsnote.backup.domain.DeliveryJob;
+import com.kidsnote.backup.domain.DeliveryJobStatus;
 import com.kidsnote.backup.domain.DeliveryTarget;
 import com.kidsnote.backup.domain.TargetStatus;
 import com.kidsnote.backup.repository.CollectedPhotoRepository;
 import com.kidsnote.backup.repository.DeliveryJobRepository;
 import com.kidsnote.backup.repository.DeliveryTargetRepository;
+import com.kidsnote.backup.util.BatchInterruptedException;
+import com.kidsnote.backup.util.CryptoContexts;
 import com.kidsnote.backup.util.CryptoException;
 import com.kidsnote.backup.util.CryptoService;
 
@@ -33,13 +36,20 @@ import com.kidsnote.backup.util.CryptoService;
  * Delivery engine (SPEC.md 5.2, AGENTS.md 2.3): polls due jobs and delivers
  * them sequentially through the {@link DeliveryChannelRegistry}.
  *
- * <p>Short-circuit: when a target hits AUTH_FAILED or QUOTA_FULL, the target
- * status flips immediately and every remaining job of that target in the same
- * batch is skipped WITHOUT calling the handler. RETRYABLE failures use
- * exponential backoff {@code min(10min * 2^retryCount, 24h)} and expire after
- * {@code maxRetryCount} attempts. Job/target failures are fully isolated.
+ * <p>Short-circuit + deferred errors (review H-4): when a target hits
+ * AUTH_FAILED, QUOTA_FULL or has an unreadable (CryptoException) config, the
+ * target status flips immediately and every remaining job of that target in
+ * the same batch is skipped WITHOUT calling the handler. The failing job is
+ * NOT failed/expired and consumes NO retry budget: it is put back to PENDING
+ * via {@link DeliveryJobRepository#recordDeferredError}, so once the user
+ * re-authenticates (target back to ACTIVE) all its jobs are due immediately —
+ * no backoff wait, no budget spent. RETRYABLE failures use exponential
+ * backoff {@code min(10min * 2^retryCount, 24h)} and expire after
+ * {@code maxRetryCount} attempts. Job/target failures are fully isolated,
+ * except {@link BatchInterruptedException} which aborts the batch (H-5).
  * {@code last_error} only ever stores a short, sanitized, stack-trace-free
- * summary.</p>
+ * summary; unexpected RuntimeExceptions are recorded as a static
+ * {@code "Unexpected error (<type>)"} summary (M-9).</p>
  */
 @Service
 public class PhotoDeliveryService {
@@ -85,6 +95,10 @@ public class PhotoDeliveryService {
         int skipped = 0;
 
         for (DeliveryJob job : jobs) {
+            // H-5: an interrupted batch thread aborts immediately, never swallowed.
+            if (Thread.currentThread().isInterrupted()) {
+                throw new BatchInterruptedException();
+            }
             if (shortCircuitedTargets.contains(job.targetId())) {
                 // Same batch, broken target: do not call the handler again.
                 skipped++;
@@ -97,7 +111,7 @@ public class PhotoDeliveryService {
             }
             // recount from the DB state to stay truthful
             DeliveryJob reloaded = jobRepository.findById(job.jobId()).orElse(job);
-            if (reloaded.status() == com.kidsnote.backup.domain.DeliveryJobStatus.SUCCESS) {
+            if (reloaded.status() == DeliveryJobStatus.SUCCESS) {
                 succeeded++;
             } else {
                 failed++;
@@ -107,10 +121,12 @@ public class PhotoDeliveryService {
     }
 
     /**
-     * Delivers a single job.
+     * Delivers a single job. Throws {@link BatchInterruptedException} through
+     * (never swallowed); every other failure is isolated to this job.
      *
      * @return {@code true} when the target was short-circuited (AUTH_FAILED /
-     *         QUOTA_FULL) and its remaining jobs in this batch must be skipped
+     *         QUOTA_FULL / unreadable config) and its remaining jobs in this
+     *         batch must be skipped without calling the handler
      */
     private boolean deliverOne(DeliveryJob job, Instant now) {
         try {
@@ -132,10 +148,13 @@ public class PhotoDeliveryService {
 
             String decryptedConfig;
             try {
-                decryptedConfig = cryptoService.decrypt(target.encryptedConfigJson());
+                decryptedConfig = CryptoContexts.decrypt(cryptoService, target.encryptedConfigJson());
             } catch (CryptoException e) {
+                // H-4: unreadable config -> target AUTH_FAILED, job deferred as
+                // PENDING (no retry budget), remaining jobs of this target skipped.
                 targetRepository.updateStatus(target.targetId(), TargetStatus.AUTH_FAILED);
-                jobRepository.markExpired(job.jobId(), "Delivery target config is unreadable", now);
+                jobRepository.recordDeferredError(job.jobId(), "Delivery target config is unreadable", now);
+                log.warn("Target {} config unreadable; AUTH_FAILED, deferred job stays PENDING", target.targetId());
                 return true;
             }
 
@@ -157,15 +176,15 @@ public class PhotoDeliveryService {
                 switch (e.category()) {
                     case AUTH_FAILED -> {
                         targetRepository.updateStatus(target.targetId(), TargetStatus.AUTH_FAILED);
-                        jobRepository.markRetryableFailure(job.jobId(), nextRetryAt(now, job.retryCount()), safeError, now);
-                        log.warn("Target {} AUTH_FAILED; short-circuiting its remaining jobs in this batch",
+                        jobRepository.recordDeferredError(job.jobId(), safeError, now);
+                        log.warn("Target {} AUTH_FAILED; deferring its jobs and short-circuiting the batch",
                                 target.targetId());
                         return true;
                     }
                     case QUOTA_FULL -> {
                         targetRepository.updateStatus(target.targetId(), TargetStatus.QUOTA_FULL);
-                        jobRepository.markRetryableFailure(job.jobId(), nextRetryAt(now, job.retryCount()), safeError, now);
-                        log.warn("Target {} QUOTA_FULL; short-circuiting its remaining jobs in this batch",
+                        jobRepository.recordDeferredError(job.jobId(), safeError, now);
+                        log.warn("Target {} QUOTA_FULL; deferring its jobs and short-circuiting the batch",
                                 target.targetId());
                         return true;
                     }
@@ -180,9 +199,12 @@ public class PhotoDeliveryService {
                     }
                 }
             }
+        } catch (BatchInterruptedException e) {
+            throw e;
         } catch (RuntimeException e) {
             // Unexpected failure: isolate this job, treat as retryable, never stop the batch.
-            String safeError = safeError(e);
+            // M-9: record a static summary only — e.getMessage() may contain sensitive detail.
+            String safeError = unexpectedErrorSummary(e);
             log.warn("Delivery of job {} failed unexpectedly (isolated): {}", job.jobId(), safeError);
             if (job.retryCount() + 1 >= properties.getMaxRetryCount()) {
                 jobRepository.markExpired(job.jobId(), safeError, now);
@@ -204,7 +226,16 @@ public class PhotoDeliveryService {
     static String safeError(Throwable e) {
         String message = e.getMessage();
         String base = message == null || message.isBlank() ? e.getClass().getSimpleName() : message;
-        base = base.replace('\n', ' ').replace('\r', ' ').trim();
-        return base.length() > MAX_ERROR_LENGTH ? base.substring(0, MAX_ERROR_LENGTH) : base;
+        return cap(base);
+    }
+
+    /** M-9: static summary for unexpected RuntimeExceptions — never the raw message. */
+    static String unexpectedErrorSummary(Throwable e) {
+        return cap("Unexpected error (" + e.getClass().getSimpleName() + ")");
+    }
+
+    private static String cap(String base) {
+        String flattened = base.replace('\n', ' ').replace('\r', ' ').trim();
+        return flattened.length() > MAX_ERROR_LENGTH ? flattened.substring(0, MAX_ERROR_LENGTH) : flattened;
     }
 }

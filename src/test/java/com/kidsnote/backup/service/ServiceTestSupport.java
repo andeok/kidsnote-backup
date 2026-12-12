@@ -49,7 +49,7 @@ import com.kidsnote.backup.util.CryptoService;
  * with a test-only key, temp staging/outbox dirs, a mutable clock and a
  * recording sleeper. No external network is touched.
  */
-abstract class ServiceTestSupport {
+public abstract class ServiceTestSupport {
 
     /** Test-only 32-byte key (Base64 of "0123456789abcdef0123456789abcdef"). Not a production key. */
     static final String TEST_MASTER_KEY = Base64.getEncoder()
@@ -149,18 +149,18 @@ abstract class ServiceTestSupport {
     }
 
     /** Mutable clock so tests can simulate the passage of time (backoff, 14-day expiry). */
-    static final class MutableClock extends Clock {
+    public static final class MutableClock extends Clock {
         private Instant instant;
 
-        MutableClock(Instant initial) {
+        public MutableClock(Instant initial) {
             this.instant = initial;
         }
 
-        void set(Instant newInstant) {
+        public void set(Instant newInstant) {
             this.instant = newInstant;
         }
 
-        void advance(Duration duration) {
+        public void advance(Duration duration) {
             this.instant = instant.plus(duration);
         }
 
@@ -181,7 +181,7 @@ abstract class ServiceTestSupport {
     }
 
     /** Records requested delays instead of actually sleeping. */
-    static final class RecordingSleeper implements Sleeper {
+    public static final class RecordingSleeper implements Sleeper {
         final List<Long> sleeps = Collections.synchronizedList(new ArrayList<>());
 
         @Override

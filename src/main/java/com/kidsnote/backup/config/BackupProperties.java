@@ -50,6 +50,18 @@ public class BackupProperties {
     /** Whether the @Scheduled batch triggers are active (tests override to false). */
     private boolean schedulingEnabled = true;
 
+    /**
+     * SSRF guard (H-6): when {@code false} (production default) only
+     * {@code https} URLs whose host does NOT resolve to a loopback / any-local /
+     * site-local / link-local / multicast / unique-local address are allowed for
+     * external downloads and upload URLs. Local {@code HttpServer} unit tests
+     * override this to {@code true}.
+     */
+    private boolean allowLocalUrls = false;
+
+    /** Maximum accepted size of one downloaded image (bytes, default 50MB). */
+    private long maxDownloadBytes = 50L * 1024L * 1024L;
+
     public Path getStagingDir() {
         return stagingDir;
     }
@@ -136,6 +148,22 @@ public class BackupProperties {
 
     public void setSchedulingEnabled(boolean schedulingEnabled) {
         this.schedulingEnabled = schedulingEnabled;
+    }
+
+    public boolean isAllowLocalUrls() {
+        return allowLocalUrls;
+    }
+
+    public void setAllowLocalUrls(boolean allowLocalUrls) {
+        this.allowLocalUrls = allowLocalUrls;
+    }
+
+    public long getMaxDownloadBytes() {
+        return maxDownloadBytes;
+    }
+
+    public void setMaxDownloadBytes(long maxDownloadBytes) {
+        this.maxDownloadBytes = maxDownloadBytes;
     }
 
     @Override

@@ -1,6 +1,9 @@
 package com.kidsnote.backup.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -13,6 +16,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -29,14 +33,17 @@ import com.kidsnote.backup.domain.DeliveryTarget;
 import com.kidsnote.backup.domain.KidsnoteSource;
 import com.kidsnote.backup.domain.SourceStatus;
 import com.kidsnote.backup.domain.User;
+import com.kidsnote.backup.repository.CollectedPhotoRepository;
+import com.kidsnote.backup.util.BatchInterruptedException;
 import com.kidsnote.backup.util.ExifNormalizer;
 
 /**
  * Tests for {@link KidsnoteCollectionService}, incl. AGENTS.md 4장 시나리오 #1:
  * a session-expired source flips to EXPIRED while the failure stays isolated
  * and the next source is still collected (photos + per-target PENDING jobs);
- * pacing jitter ranges; and duplicate (source_id, image_id) skipping.
- * All external calls go through a fake client — zero network.
+ * pacing jitter ranges; duplicate (source_id, image_id) skipping; per-source
+ * staging isolation (H-3 / P0-5); DB failure orphan cleanup; interrupt abort
+ * (H-5); zero-target skip (M-11). All external calls go through a fake client.
  */
 class KidsnoteCollectionServiceTest extends ServiceTestSupport {
 
@@ -71,10 +78,18 @@ class KidsnoteCollectionServiceTest extends ServiceTestSupport {
         }
     }
 
-    private KidsnoteCollectionService newService(FakeKidsnoteApiClient fake, RecordingSleeper sleeper) {
+    private KidsnoteCollectionService newService(FakeKidsnoteApiClient fake, Sleeper sleeper) {
         return new KidsnoteCollectionService(
                 sourceRepository, targetRepository, photoRepository, jobRepository,
-                fake, cryptoService, new ExifNormalizer(), properties, sleeper,
+                fake, cryptoService, new ExifNormalizer(properties), properties, sleeper,
+                transactionManager(), clock);
+    }
+
+    private KidsnoteCollectionService newService(FakeKidsnoteApiClient fake, Sleeper sleeper,
+            CollectedPhotoRepository photoRepoOverride) {
+        return new KidsnoteCollectionService(
+                sourceRepository, targetRepository, photoRepoOverride, jobRepository,
+                fake, cryptoService, new ExifNormalizer(properties), properties, sleeper,
                 transactionManager(), clock);
     }
 
@@ -123,6 +138,9 @@ class KidsnoteCollectionServiceTest extends ServiceTestSupport {
             assertTrue(jobs.stream().anyMatch(j -> j.targetId() == sftp.targetId()));
             assertTrue(jobs.stream().anyMatch(j -> j.targetId() == mybox.targetId()));
             assertTrue(Files.isRegularFile(Path.of(photo.stagingPath())), "staging file must exist");
+            // H-3: staging path is isolated per source
+            assertTrue(photo.stagingPath().contains("src-" + sourceB.sourceId() + java.io.File.separator),
+                    "staging path must live under staging/src-{sourceId}/ but was " + photo.stagingPath());
         }
 
         // pacing: one source delay in [15000,45000] (between A and B), then one
@@ -136,6 +154,38 @@ class KidsnoteCollectionServiceTest extends ServiceTestSupport {
                     "image jitter must be within [500,1500]ms but was " + jitter);
         }
         assertEquals(2, fake.downloads.size());
+    }
+
+    @Test
+    void p0_5_sameImageIdFromTwoSourcesUsesSeparatedStagingPaths() throws IOException {
+        User user = insertUser("u1");
+        KidsnoteSource sourceA = insertSource(user.userId(), "childA", "sessA");
+        KidsnoteSource sourceB = insertSource(user.userId(), "childB", "sessB");
+        DeliveryTarget sftp = insertTarget(user.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"out\"}");
+        subscriptionRepository.upsert(sourceA.sourceId(), sftp.targetId(), true);
+        subscriptionRepository.upsert(sourceB.sourceId(), sftp.targetId(), true);
+
+        FakeKidsnoteApiClient fake = new FakeKidsnoteApiClient();
+        KidsnoteReportImage shared = new KidsnoteReportImage("r", "imgSHARED",
+                URI.create("https://cdn.example.com/shared.jpg"),
+                Instant.parse("2026-05-20T06:30:00Z"), "shared.jpg");
+        fake.imagesByChild.put("childA", List.of(shared));
+        fake.imagesByChild.put("childB", List.of(shared));
+
+        CollectionSummary summary = newService(fake, new RecordingSleeper()).collectActiveSources();
+        assertEquals(2, summary.photosCollected(), "both sources collect the same image_id independently");
+
+        CollectedPhoto photoA = photoRepository.findBySourceIdAndImageId(sourceA.sourceId(), "imgSHARED").orElseThrow();
+        CollectedPhoto photoB = photoRepository.findBySourceIdAndImageId(sourceB.sourceId(), "imgSHARED").orElseThrow();
+        assertNotEquals(photoA.stagingPath(), photoB.stagingPath(), "staging paths must differ per source");
+        assertTrue(photoA.stagingPath().contains("src-" + sourceA.sourceId() + java.io.File.separator));
+        assertTrue(photoB.stagingPath().contains("src-" + sourceB.sourceId() + java.io.File.separator));
+        assertTrue(Files.isRegularFile(Path.of(photoA.stagingPath())));
+        assertTrue(Files.isRegularFile(Path.of(photoB.stagingPath())));
+
+        // removing source A's staging file (e.g. its cleanup) must not touch B's
+        Files.delete(Path.of(photoA.stagingPath()));
+        assertTrue(Files.isRegularFile(Path.of(photoB.stagingPath())), "source B staging file must be preserved");
     }
 
     @Test
@@ -169,6 +219,10 @@ class KidsnoteCollectionServiceTest extends ServiceTestSupport {
         User user = insertUser("u1");
         KidsnoteSource broken = insertSourceWithRawEncrypted(user.userId(), "not-a-valid-token", "also-not-valid");
         KidsnoteSource good = insertSource(user.userId(), "childB", "sessB");
+        DeliveryTarget sftp = insertTarget(user.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"out\"}");
+        // both sources need an enabled target, otherwise the zero-target skip (M-11) fires first
+        subscriptionRepository.upsert(broken.sourceId(), sftp.targetId(), true);
+        subscriptionRepository.upsert(good.sourceId(), sftp.targetId(), true);
 
         FakeKidsnoteApiClient fake = new FakeKidsnoteApiClient();
         fake.imagesByChild.put("childB", List.of(
@@ -183,5 +237,92 @@ class KidsnoteCollectionServiceTest extends ServiceTestSupport {
                 sourceRepository.findById(broken.sourceId()).orElseThrow().status());
         assertEquals(SourceStatus.ACTIVE,
                 sourceRepository.findById(good.sourceId()).orElseThrow().status());
+    }
+
+    @Test
+    void m11_sourceWithoutEnabledTargetsIsSkippedWithoutStagingFiles() {
+        User user = insertUser("u1");
+        KidsnoteSource lonely = insertSource(user.userId(), "childA", "sessA");
+        // no subscriptions at all
+        FakeKidsnoteApiClient fake = new FakeKidsnoteApiClient();
+        fake.imagesByChild.put("childA", List.of(
+                new KidsnoteReportImage("r1", "img1", URI.create("https://cdn.example.com/1.jpg"),
+                        Instant.parse("2026-05-20T06:30:00Z"), "A.jpg")));
+
+        CollectionSummary summary = newService(fake, new RecordingSleeper()).collectActiveSources();
+        assertEquals(1, summary.sourcesVisited());
+        assertEquals(0, summary.photosCollected(), "no enabled targets -> no collection, no orphan staging files");
+        assertEquals(0, fake.downloads.size(), "must not even download");
+        assertTrue(photoRepository.findBySourceIdAndImageId(lonely.sourceId(), "img1").isEmpty());
+        try (var stream = Files.list(stagingDir)) {
+            assertEquals(0, stream.count(), "staging dir must stay empty");
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Test
+    void dbFailureAfterDownloadDeletesOrphanStagingFile() {
+        User user = insertUser("u1");
+        KidsnoteSource source = insertSource(user.userId(), "childB", "sessB");
+        DeliveryTarget sftp = insertTarget(user.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"out\"}");
+        subscriptionRepository.upsert(source.sourceId(), sftp.targetId(), true);
+
+        FakeKidsnoteApiClient fake = new FakeKidsnoteApiClient();
+        fake.imagesByChild.put("childB", List.of(
+                new KidsnoteReportImage("r1", "img1", URI.create("https://cdn.example.com/1.jpg"),
+                        Instant.parse("2026-05-20T06:30:00Z"), "A.jpg")));
+
+        // repository that fails on insert -> transaction rolls back -> orphan file removed
+        CollectedPhotoRepository failingRepo = new CollectedPhotoRepository(jdbcTemplate) {
+            @Override
+            public Optional<CollectedPhoto> insertOrIgnore(CollectedPhoto photo) {
+                throw new IllegalStateException("simulated DB failure");
+            }
+        };
+
+        CollectionSummary summary = newService(fake, new RecordingSleeper(), failingRepo).collectActiveSources();
+        assertEquals(0, summary.photosCollected());
+        assertEquals(1, fake.downloads.size(), "download happened before the DB failure");
+        assertTrue(photoRepository.findBySourceIdAndImageId(source.sourceId(), "img1").isEmpty());
+        try (var stream = Files.walk(stagingDir)) {
+            assertEquals(0, stream.filter(Files::isRegularFile).count(),
+                    "the orphaned staging file must be deleted after the DB failure");
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Test
+    void h5_interruptedBatchAbortsImmediatelyAndIsNotSwallowed() {
+        User user = insertUser("u1");
+        KidsnoteSource sourceA = insertSource(user.userId(), "childA", "sessA");
+        KidsnoteSource sourceB = insertSource(user.userId(), "childB", "sessB");
+        DeliveryTarget sftp = insertTarget(user.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"out\"}");
+        subscriptionRepository.upsert(sourceA.sourceId(), sftp.targetId(), true);
+        subscriptionRepository.upsert(sourceB.sourceId(), sftp.targetId(), true);
+
+        FakeKidsnoteApiClient fake = new FakeKidsnoteApiClient();
+        fake.imagesByChild.put("childA", List.of(
+                new KidsnoteReportImage("r1", "imgA", URI.create("https://cdn.example.com/a.jpg"),
+                        Instant.parse("2026-05-20T06:30:00Z"), "A.jpg")));
+
+        // the sleeper interrupts on the SECOND sleep (the source-delay between
+        // A and B); the first sleep is A's image jitter and passes normally
+        java.util.concurrent.atomic.AtomicInteger sleepCalls = new java.util.concurrent.atomic.AtomicInteger();
+        Sleeper interrupting = millis -> {
+            if (sleepCalls.incrementAndGet() >= 2) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedException("simulated interrupt");
+            }
+        };
+
+        BatchInterruptedException e = assertThrows(BatchInterruptedException.class,
+                () -> newService(fake, interrupting).collectActiveSources());
+        assertEquals("Batch was interrupted", e.getMessage());
+        assertTrue(Thread.interrupted(), "the interrupt flag must stay set"); // clears the flag again
+        // source A was processed, source B never started
+        assertTrue(photoRepository.findBySourceIdAndImageId(sourceA.sourceId(), "imgA").isPresent());
+        assertTrue(photoRepository.findBySourceIdAndImageId(sourceB.sourceId(), "imgA").isEmpty());
     }
 }

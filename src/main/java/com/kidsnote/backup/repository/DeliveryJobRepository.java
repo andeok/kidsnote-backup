@@ -137,6 +137,24 @@ public class DeliveryJobRepository {
     }
 
     /**
+     * Records a deferred (non-retryable) error on a still-open job WITHOUT
+     * consuming retry budget (review H-4): the job goes back to
+     * {@code PENDING} with {@code next_retry_at = NULL} and the given
+     * {@code last_error}, so as soon as the target is re-activated (ACTIVE)
+     * the job is due again immediately — no backoff wait, no retry_count
+     * increment. Used for AUTH_FAILED / QUOTA_FULL / unreadable target config.
+     *
+     * @return number of affected rows
+     */
+    public int recordDeferredError(long jobId, String lastError, Instant updatedAt) {
+        Objects.requireNonNull(updatedAt, "updatedAt must not be null");
+        return jdbcTemplate.update(
+                "UPDATE delivery_jobs SET status = 'PENDING', next_retry_at = NULL, last_error = ?,"
+                        + " updated_at = ? WHERE job_id = ? AND status IN ('PENDING', 'FAILED')",
+                lastError, TimestampCodec.format(updatedAt), jobId);
+    }
+
+    /**
      * Transitions a single still-open job (PENDING/FAILED) to EXPIRED and
      * clears its retry schedule.
      *

@@ -71,8 +71,9 @@ class BackupBatchServiceTest extends ServiceTestSupport {
     private BackupBatchService newBatchService(FakeKidsnoteApiClient fake, RecordingSleeper sleeper) {
         KidsnoteCollectionService collection = new KidsnoteCollectionService(
                 sourceRepository, targetRepository, photoRepository, jobRepository,
-                fake, cryptoService, new ExifNormalizer(), properties, sleeper, transactionManager(), clock);
-        DeliveryChannelRegistry registry = new DeliveryChannelRegistry(List.of(new SftpOutboxHandler(properties)));
+                fake, cryptoService, new ExifNormalizer(properties), properties, sleeper, transactionManager(), clock);
+        DeliveryChannelRegistry registry = new DeliveryChannelRegistry(
+                List.of(new SftpOutboxHandler(properties, new tools.jackson.databind.ObjectMapper())));
         PhotoDeliveryService delivery = new PhotoDeliveryService(
                 jobRepository, photoRepository, targetRepository, registry, cryptoService, properties, clock);
         StagingCleanupService cleanup = new StagingCleanupService(photoRepository, jobRepository, properties, clock);
@@ -102,7 +103,9 @@ class BackupBatchServiceTest extends ServiceTestSupport {
 
         var photo = photoRepository.findBySourceIdAndImageId(source.sourceId(), "img1").orElseThrow();
         assertNull(photo.stagingPath(), "staging_path cleared after cleanup");
-        assertFalse(Files.exists(stagingDir.resolve("img1-A.jpg")), "staging file deleted");
+        // H-3: staging file lived under the per-source subdirectory
+        assertFalse(Files.exists(stagingDir.resolve("src-" + source.sourceId()).resolve("img1-A.jpg")),
+                "staging file deleted");
         assertTrue(Files.isRegularFile(outboxDir.resolve("out").resolve("img1-A.jpg")),
                 "delivered into the outbox under the staging file name");
         assertEquals(DeliveryJobStatus.SUCCESS, jobRepository.findByPhotoId(photo.photoId()).get(0).status());

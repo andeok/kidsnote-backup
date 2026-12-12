@@ -15,7 +15,7 @@
     <artifactId>kidsnote-backup</artifactId>
     <version>0.0.1-SNAPSHOT</version>
     <name>kidsnote-backup</name>
-    <description>Kidsnote auto-backup service (Phase 1: SQLite init + CryptoService)</description>
+    <description>Kidsnote auto-backup service (Phase 3: collection/delivery/cleanup engine on SQLite + AES-256-GCM)</description>
 
     <properties>
         <java.version>25</java.version>
