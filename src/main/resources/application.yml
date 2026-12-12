@@ -1,0 +1,18 @@
+spring:
+  application:
+    name: kidsnote-backup
+  sql:
+    init:
+      # schema.sql is executed by SqliteSchemaInitializer (idempotent, IF NOT EXISTS)
+      mode: never
+
+app:
+  sqlite:
+    # SQLite database file path (":memory:" is also supported).
+    # Parent directories are created automatically for file databases.
+    path: ./data/kidsnote-backup.db
+  crypto:
+    # Base64-encoded 32-byte (256-bit) master key. MUST be provided via the
+    # KIDSNOTE_MASTER_KEY environment variable in production. Never hardcode
+    # a real key here; startup fails fast when it is missing or invalid.
+    master-key: ${KIDSNOTE_MASTER_KEY:}

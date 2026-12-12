@@ -1,0 +1,36 @@
+# Maven build output
+target/
+
+# SQLite database files (runtime artifacts, never commit)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+data/
+
+# IDE settings
+.idea/
+.vscode/
+*.iml
+.classpath
+.project
+.settings/
+.factorypath
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Environment / local override files (may contain secrets - never commit)
+.env
+.env.*
+application-local.yml
+application-local.properties
+
+# Runtime staging / outbox working directories
+staging/
+outbox/
