@@ -151,4 +151,72 @@ class InviteCodeRepositoryTest extends RepositoryTestSupport {
         List<InviteCode> all = inviteCodeRepository.findAllOrderByCreatedAtDesc();
         assertEquals(List.of("C2", "C3", "C1"), all.stream().map(InviteCode::code).toList());
     }
+
+    @Test
+    void findAllWithIdOrderByCreatedAtDescReturnsRowidsNewestFirst() {
+        User admin = insertUser("admin");
+        // explicit created_at values make the ordering deterministic
+        jdbcTemplate.update(
+                "INSERT INTO invite_codes (code, created_by, expires_at, created_at) VALUES (?, ?, ?, ?)",
+                "W1", admin.userId(), null, "2026-01-01T00:00:00.000Z");
+        jdbcTemplate.update(
+                "INSERT INTO invite_codes (code, created_by, expires_at, created_at) VALUES (?, ?, ?, ?)",
+                "W2", admin.userId(), null, "2026-03-01T00:00:00.000Z");
+        jdbcTemplate.update(
+                "INSERT INTO invite_codes (code, created_by, expires_at, created_at) VALUES (?, ?, ?, ?)",
+                "W3", admin.userId(), null, "2026-02-01T00:00:00.000Z");
+        // same created_at as W2: rowid DESC must break the tie (W4 inserted later wins)
+        jdbcTemplate.update(
+                "INSERT INTO invite_codes (code, created_by, expires_at, created_at) VALUES (?, ?, ?, ?)",
+                "W4", admin.userId(), null, "2026-03-01T00:00:00.000Z");
+
+        List<InviteCodeRepository.InviteCodeRow> all = inviteCodeRepository.findAllWithIdOrderByCreatedAtDesc();
+        assertEquals(List.of("W4", "W2", "W3", "W1"),
+                all.stream().map(row -> row.inviteCode().code()).toList());
+        // ids are the opaque SQLite rowids; W4/W2 share created_at, so the
+        // rowid DESC tie-break puts the later-inserted W4 first (4 before 2)
+        List<Long> ids = all.stream().map(InviteCodeRepository.InviteCodeRow::id).toList();
+        assertEquals(4, ids.stream().distinct().count(), "each row must carry a distinct rowid");
+        assertTrue(ids.get(0) > ids.get(1), "rowid DESC must break the created_at tie, got " + ids);
+        // findById returns the same row
+        InviteCodeRepository.InviteCodeRow byId =
+                inviteCodeRepository.findById(ids.get(2)).orElseThrow();
+        assertEquals("W3", byId.inviteCode().code());
+        assertEquals(ids.get(2), byId.id());
+        assertTrue(inviteCodeRepository.findById(-1L).isEmpty());
+        assertTrue(inviteCodeRepository.findById(999_999L).isEmpty());
+    }
+
+    @Test
+    void deleteUnusedByIdDeletesOnlyUnusedCodes() {
+        User admin = insertUser("admin");
+        User bob = insertUser("bob");
+        inviteCodeRepository.insert(new InviteCode("DEL-FREE", admin.userId(), null, null, null));
+        inviteCodeRepository.insert(new InviteCode("DEL-USED", admin.userId(), null, null, null));
+        inviteCodeRepository.markUsedIfAvailable("DEL-USED", bob.userId(), NOW);
+        long freeId = idOf("DEL-FREE");
+        long usedId = idOf("DEL-USED");
+
+        // unused code: deleted atomically, exactly one row
+        assertTrue(inviteCodeRepository.deleteUnusedById(freeId));
+        assertTrue(inviteCodeRepository.findById(freeId).isEmpty());
+        assertTrue(inviteCodeRepository.findByCode("DEL-FREE").isEmpty());
+        // deleting again -> false (no longer exists)
+        assertFalse(inviteCodeRepository.deleteUnusedById(freeId));
+
+        // used code: DELETE ... AND used_by IS NULL matches nothing -> false, row intact
+        assertFalse(inviteCodeRepository.deleteUnusedById(usedId));
+        assertEquals(bob.userId(), inviteCodeRepository.findById(usedId).orElseThrow().inviteCode().usedBy());
+
+        // non-existent id -> false
+        assertFalse(inviteCodeRepository.deleteUnusedById(424_242L));
+    }
+
+    private long idOf(String code) {
+        return inviteCodeRepository.findAllWithIdOrderByCreatedAtDesc().stream()
+                .filter(row -> row.inviteCode().code().equals(code))
+                .findFirst()
+                .orElseThrow(() -> new IllegalStateException("fixture code missing: " + code))
+                .id();
+    }
 }

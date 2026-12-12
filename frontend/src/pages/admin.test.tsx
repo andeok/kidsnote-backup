@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, screen } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 
 import { AdminPage } from './AdminPage';
-import type { BatchStatusResponse } from '../api/types';
+import type { BatchStatusResponse, InviteCodeResponse } from '../api/types';
 import {
   errorReply,
   jsonReply,
@@ -25,9 +25,16 @@ function stubAdmin(options?: {
   runStatus?: number;
   statusSequence?: BatchStatusResponse[];
   inviteStatus?: number;
+  inviteList?: InviteCodeResponse[];
+  deleteStatus?: number;
+  deleteCode?: string;
+  deleteGate?: Promise<void>;
 }) {
   let statusCalls = 0;
   const sequence = options?.statusSequence ?? [{ running: false, lastSummary: null }];
+  // Mutable server-side list: POST unshifts a new masked entry, DELETE removes by id.
+  const inviteList = [...(options?.inviteList ?? [])];
+  let nextInviteId = inviteList.reduce((max, c) => Math.max(max, c.id), 0) + 1;
   return stubFetch((url, init) => {
     const method = init.method ?? 'GET';
     if (url === '/api/admin/batch/status') {
@@ -41,15 +48,78 @@ function stubAdmin(options?: {
       }
       return jsonReply({ status: 'STARTED' }, 202);
     }
+    if (url === '/api/admin/invite-codes' && method === 'GET') {
+      return jsonReply(inviteList);
+    }
     if (url === '/api/admin/invite-codes' && method === 'POST') {
       if (options?.inviteStatus && options.inviteStatus !== 201) return errorReply('FORBIDDEN', options.inviteStatus);
+      const plaintext = 'ABCD-EFGH-1234-XYZ';
+      const entry: InviteCodeResponse = {
+        id: nextInviteId++,
+        codeMasked: `${plaintext.slice(0, 4)}***${plaintext.slice(-4)}`,
+        used: false,
+        usedBy: null,
+        expiresAt: '2026-12-13T00:00:00Z',
+        createdAt: '2026-12-12T00:00:00Z',
+        expired: false,
+      };
+      inviteList.unshift(entry);
       return jsonReply(
-        { code: 'ABCD-EFGH-1234-XYZ', expiresAt: '2026-12-13T00:00:00Z', createdAt: '2026-12-12T00:00:00Z' },
+        { code: plaintext, expiresAt: entry.expiresAt, createdAt: entry.createdAt },
         201,
       );
     }
+    const deleteMatch = url.match(/^\/api\/admin\/invite-codes\/(\d+)$/);
+    if (deleteMatch && method === 'DELETE') {
+      const finish = () => {
+        if (options?.deleteStatus && options.deleteStatus !== 204) {
+          return errorReply(options.deleteCode ?? 'INVITE_CODE_ALREADY_USED', options.deleteStatus);
+        }
+        const id = Number(deleteMatch[1]);
+        const idx = inviteList.findIndex((c) => c.id === id);
+        if (idx >= 0) inviteList.splice(idx, 1);
+        return { status: 204 };
+      };
+      return options?.deleteGate ? options.deleteGate.then(finish) : finish();
+    }
     return errorReply('NOT_FOUND', 404);
   });
+}
+
+const UNUSED_CODE: InviteCodeResponse = {
+  id: 21,
+  codeMasked: 'DDDD***WWWW',
+  used: false,
+  usedBy: null,
+  expiresAt: '2026-12-13T00:00:00Z',
+  createdAt: '2026-12-12T00:00:00Z',
+  expired: false,
+};
+
+const USED_CODE: InviteCodeResponse = {
+  id: 22,
+  codeMasked: 'EEEE***VVVV',
+  used: true,
+  usedBy: 3,
+  expiresAt: '2026-12-14T00:00:00Z',
+  createdAt: '2026-12-12T01:00:00Z',
+  expired: false,
+};
+
+const EXPIRED_UNUSED_CODE: InviteCodeResponse = {
+  id: 23,
+  codeMasked: 'FFFF***UUUU',
+  used: false,
+  usedBy: null,
+  expiresAt: '2026-01-01T00:00:00Z',
+  createdAt: '2025-12-31T00:00:00Z',
+  expired: true,
+};
+
+function listGetCalls(fetchMock: ReturnType<typeof stubFetch>) {
+  return fetchMock.mock.calls.filter(
+    ([url, init]) => url === '/api/admin/invite-codes' && (init as RequestInit | undefined)?.method !== 'POST',
+  );
 }
 
 describe('AdminPage', () => {
@@ -207,5 +277,132 @@ describe('AdminPage', () => {
     await act(async () => {});
     expect(screen.getByText(/이미 백업 배치가 실행 중입니다/)).toBeInTheDocument();
     expect(screen.getByText('실행 중')).toBeInTheDocument();
+  });
+
+  it('loads the server-side invite code list on mount with masked codes and status badges', async () => {
+    setXsrfCookie('tok');
+    const fetchMock = stubAdmin({
+      inviteList: [UNUSED_CODE, USED_CODE, EXPIRED_UNUSED_CODE],
+    });
+    renderWithProviders(<AdminPage />, { user: TEST_ADMIN });
+
+    const section = await screen.findByLabelText('발급된 초대 코드 목록');
+    await within(section).findByText('DDDD***WWWW');
+    // masked codes + badges + expiry timestamps are rendered
+    expect(within(section).getByText('사용 가능')).toBeInTheDocument();
+    expect(within(section).getByText('EEEE***VVVV')).toBeInTheDocument();
+    expect(within(section).getByText('사용 완료')).toBeInTheDocument();
+    expect(within(section).getByText('FFFF***UUUU')).toBeInTheDocument();
+    expect(within(section).getByText('만료됨')).toBeInTheDocument();
+    expect(section).toHaveTextContent('만료:');
+    // the plaintext code never appears (the stub only returns masked codes)
+    expect(section.textContent).not.toContain('ABCD-EFGH-1234-XYZ');
+    // mount triggered GET /api/admin/invite-codes
+    expect(listGetCalls(fetchMock).length).toBeGreaterThanOrEqual(1);
+
+    // used code has NO delete button; unused (available + expired) codes do
+    const items = within(section).getAllByRole('listitem');
+    const usedItem = items.find((li) => li.textContent?.includes('EEEE***VVVV'));
+    const unusedItem = items.find((li) => li.textContent?.includes('DDDD***WWWW'));
+    const expiredItem = items.find((li) => li.textContent?.includes('FFFF***UUUU'));
+    expect(usedItem).toBeDefined();
+    expect(within(usedItem as HTMLElement).queryByRole('button', { name: '삭제' })).toBeNull();
+    expect(within(unusedItem as HTMLElement).getByRole('button', { name: '삭제' })).toBeInTheDocument();
+    expect(within(expiredItem as HTMLElement).getByRole('button', { name: '삭제' })).toBeInTheDocument();
+  });
+
+  it('deletes an unused invite code via DELETE /api/admin/invite-codes/:id and refreshes the list', async () => {
+    setXsrfCookie('tok');
+    const fetchMock = stubAdmin({ inviteList: [UNUSED_CODE, USED_CODE] });
+    renderWithProviders(<AdminPage />, { user: TEST_ADMIN });
+
+    const section = await screen.findByLabelText('발급된 초대 코드 목록');
+    const item = (await within(section).findAllByRole('listitem')).find((li) =>
+      li.textContent?.includes('DDDD***WWWW'),
+    ) as HTMLElement;
+    fireEvent.click(within(item).getByRole('button', { name: '삭제' }));
+
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(
+        ([url, init]) => url === '/api/admin/invite-codes/21' && (init as RequestInit).method === 'DELETE',
+      );
+      expect(call).toBeDefined();
+      // CSRF token echoed on the state-changing request
+      expect(((call![1] as RequestInit).headers as Record<string, string>)['X-XSRF-TOKEN']).toBe('tok');
+    });
+
+    // success notice + the deleted code disappears after the list refresh
+    expect(await screen.findByText('초대 코드를 삭제했습니다.')).toBeInTheDocument();
+    await waitFor(() => expect(within(section).queryByText('DDDD***WWWW')).toBeNull());
+    expect(within(section).getByText('EEEE***VVVV')).toBeInTheDocument();
+    // the list was re-fetched after the delete (mount GET + post-delete GET)
+    expect(listGetCalls(fetchMock).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('shows the Korean error banner when the delete is rejected (409 already used)', async () => {
+    setXsrfCookie('tok');
+    stubAdmin({
+      inviteList: [{ ...UNUSED_CODE, id: 31, codeMasked: 'GGGG***TTTT' }],
+      deleteStatus: 409,
+      deleteCode: 'INVITE_CODE_ALREADY_USED',
+    });
+    renderWithProviders(<AdminPage />, { user: TEST_ADMIN });
+
+    const section = await screen.findByLabelText('발급된 초대 코드 목록');
+    const item = (await within(section).findAllByRole('listitem')).find((li) =>
+      li.textContent?.includes('GGGG***TTTT'),
+    ) as HTMLElement;
+    fireEvent.click(within(item).getByRole('button', { name: '삭제' }));
+
+    expect(await screen.findByText('이미 사용된 초대 코드라 삭제할 수 없습니다.')).toBeInTheDocument();
+    // the entry stays in the list (server rejected the delete)
+    expect(within(section).getByText('GGGG***TTTT')).toBeInTheDocument();
+  });
+
+  it('prevents duplicate delete clicks while a delete is in flight (deletingId)', async () => {
+    setXsrfCookie('tok');
+    let releaseDelete: () => void = () => {};
+    const deleteGate = new Promise<void>((resolve) => {
+      releaseDelete = resolve;
+    });
+    const fetchMock = stubAdmin({ inviteList: [UNUSED_CODE], deleteGate });
+    renderWithProviders(<AdminPage />, { user: TEST_ADMIN });
+
+    const section = await screen.findByLabelText('발급된 초대 코드 목록');
+    const item = (await within(section).findAllByRole('listitem')).find((li) =>
+      li.textContent?.includes('DDDD***WWWW'),
+    ) as HTMLElement;
+    const deleteButton = within(item).getByRole('button', { name: '삭제' });
+    fireEvent.click(deleteButton);
+
+    // while the DELETE is pending the button is disabled and shows progress
+    const pendingButton = await within(item).findByRole('button', { name: '삭제 중…' });
+    expect(pendingButton).toBeDisabled();
+    fireEvent.click(pendingButton); // must be a no-op
+    await act(async () => {});
+    const deleteCalls = fetchMock.mock.calls.filter(
+      ([url, init]) => url === '/api/admin/invite-codes/21' && (init as RequestInit).method === 'DELETE',
+    );
+    expect(deleteCalls.length).toBe(1);
+
+    releaseDelete();
+    expect(await screen.findByText('초대 코드를 삭제했습니다.')).toBeInTheDocument();
+  });
+
+  it('refreshes the server list after issuing a new invite code', async () => {
+    setXsrfCookie('tok');
+    const fetchMock = stubAdmin({ inviteList: [USED_CODE] });
+    renderWithProviders(<AdminPage />, { user: TEST_ADMIN });
+    await screen.findByText('대기 중');
+    const section = await screen.findByLabelText('발급된 초대 코드 목록');
+    await within(section).findByText('EEEE***VVVV');
+    const getsBefore = listGetCalls(fetchMock).length;
+
+    fireEvent.click(screen.getByRole('button', { name: '24시간' }));
+
+    // the freshly issued code shows up masked in the server list (plaintext stays in the session list only)
+    await within(section).findByText('ABCD***-XYZ');
+    expect(screen.getByText('ABCD-EFGH-1234-XYZ')).toBeInTheDocument();
+    await waitFor(() => expect(listGetCalls(fetchMock).length).toBeGreaterThan(getsBefore));
   });
 });

@@ -119,6 +119,7 @@ export interface InviteCodeCreatedResponse {
 }
 
 export interface InviteCodeResponse {
+  id: number;
   codeMasked: string;
   used: boolean;
   usedBy: number | null;

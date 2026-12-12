@@ -35,8 +35,10 @@ public final class MiscResponses {
     /**
      * {@code GET /api/admin/invite-codes} element — the stored code is masked
      * (first/last 4 chars only); only usage/expiry metadata is shown in full.
+     * {@code id} is the opaque SQLite rowid used in {@code DELETE .../invite-codes/{id}}.
      */
     public record InviteCodeResponse(
+            long id,
             String codeMasked,
             boolean used,
             Long usedBy,
@@ -44,9 +46,10 @@ public final class MiscResponses {
             String createdAt,
             boolean expired) {
 
-        public static InviteCodeResponse masked(String code, Long usedBy, Instant expiresAt, Instant createdAt,
-                Instant now) {
+        public static InviteCodeResponse masked(long id, String code, Long usedBy, Instant expiresAt,
+                Instant createdAt, Instant now) {
             return new InviteCodeResponse(
+                    id,
                     mask(code),
                     usedBy != null,
                     usedBy,

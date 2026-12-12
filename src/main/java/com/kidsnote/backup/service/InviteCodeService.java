@@ -11,6 +11,8 @@ import org.springframework.stereotype.Service;
 
 import com.kidsnote.backup.domain.InviteCode;
 import com.kidsnote.backup.repository.InviteCodeRepository;
+import com.kidsnote.backup.repository.InviteCodeRepository.InviteCodeRow;
+import com.kidsnote.backup.web.ApiException;
 
 /**
  * Admin-only invite code management. Codes are 16 bytes from
@@ -44,7 +46,31 @@ public class InviteCodeService {
         return inviteCodeRepository.insert(new InviteCode(code, adminUserId, null, expiresAt, null));
     }
 
-    public List<InviteCode> listInviteCodes() {
-        return inviteCodeRepository.findAllOrderByCreatedAtDesc();
+    /** All invite codes with their opaque rowid, newest first — for the admin list endpoint. */
+    public List<InviteCodeRow> listInviteCodesWithId() {
+        return inviteCodeRepository.findAllWithIdOrderByCreatedAtDesc();
+    }
+
+    /**
+     * Deletes (revokes) an unused invite code by its opaque id.
+     *
+     * <p>The conditional {@code DELETE ... WHERE used_by IS NULL} is the atomic
+     * guard: if it deletes nothing, the code is either already used or missing.
+     * The follow-up {@code findById} only distinguishes those two cases for the
+     * error code — the plaintext code is never put into the exception message
+     * (AGENTS.md 1.1: messages are static strings).</p>
+     *
+     * @throws ApiException 404 {@code INVITE_CODE_NOT_FOUND} when no row has this id
+     * @throws ApiException 409 {@code INVITE_CODE_ALREADY_USED} when the code was already consumed
+     */
+    public void deleteUnusedInviteCode(long id) {
+        if (inviteCodeRepository.deleteUnusedById(id)) {
+            return;
+        }
+        InviteCodeRow row = inviteCodeRepository.findById(id).orElse(null);
+        if (row != null && row.inviteCode().usedBy() != null) {
+            throw ApiException.conflict("INVITE_CODE_ALREADY_USED", "The invite code has already been used");
+        }
+        throw ApiException.notFound("INVITE_CODE_NOT_FOUND", "The invite code does not exist");
     }
 }

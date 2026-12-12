@@ -7,13 +7,16 @@ import jakarta.validation.Valid;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import com.kidsnote.backup.domain.InviteCode;
+import com.kidsnote.backup.repository.InviteCodeRepository.InviteCodeRow;
 import com.kidsnote.backup.security.SecurityUtils;
 import com.kidsnote.backup.service.BackupBatchService;
 import com.kidsnote.backup.service.BatchRunSummary;
@@ -55,13 +58,34 @@ public class AdminController {
                 created.createdAt() == null ? null : created.createdAt().toString()));
     }
 
-    /** Lists issued invite codes with the stored code masked (front/back 4 chars only). */
+    /**
+     * Lists issued invite codes with the stored code masked (front/back 4 chars
+     * only) and the opaque rowid {@code id} for admin delete operations. The
+     * plaintext code is NEVER included (AGENTS.md 1.1) — it was returned exactly
+     * once by {@code POST /api/admin/invite-codes}.
+     */
     @GetMapping("/invite-codes")
     public List<InviteCodeResponse> listInviteCodes() {
         java.time.Instant now = clock.instant();
-        return inviteCodeService.listInviteCodes().stream()
-                .map(code -> InviteCodeResponse.masked(code.code(), code.usedBy(), code.expiresAt(), code.createdAt(), now))
+        return inviteCodeService.listInviteCodesWithId().stream()
+                .map((InviteCodeRow row) -> {
+                    InviteCode code = row.inviteCode();
+                    return InviteCodeResponse.masked(
+                            row.id(), code.code(), code.usedBy(), code.expiresAt(), code.createdAt(), now);
+                })
                 .toList();
+    }
+
+    /**
+     * Revokes (deletes) an unused invite code by its opaque id.
+     * Answers {@code 204 No Content} on success, {@code 404 INVITE_CODE_NOT_FOUND}
+     * for unknown ids and {@code 409 INVITE_CODE_ALREADY_USED} for consumed codes.
+     * ROLE_ADMIN + CSRF protection are applied by the security filter chain.
+     */
+    @DeleteMapping("/invite-codes/{id}")
+    public ResponseEntity<Void> deleteInviteCode(@PathVariable long id) {
+        inviteCodeService.deleteUnusedInviteCode(id);
+        return ResponseEntity.noContent().build();
     }
 
     /**

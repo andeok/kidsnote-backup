@@ -16,6 +16,8 @@ const CODE_MESSAGES: Record<string, string> = {
   NOT_FOUND: '요청한 항목을 찾을 수 없습니다.',
   INTERNAL_ERROR: '일시적인 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.',
   INVITE_CODE_UNAVAILABLE: '사용할 수 없거나 만료된 초대 코드입니다.',
+  INVITE_CODE_NOT_FOUND: '해당 초대 코드를 찾을 수 없습니다. 이미 삭제되었을 수 있습니다.',
+  INVITE_CODE_ALREADY_USED: '이미 사용된 초대 코드라 삭제할 수 없습니다.',
   USERNAME_TAKEN: '이미 사용 중인 아이디입니다. 다른 아이디를 입력해 주세요.',
   SOURCE_NOT_FOUND: '키즈노트 연동 정보를 찾을 수 없습니다.',
   SOURCE_NOT_OWNED: '해당 연동에 접근할 권한이 없습니다.',

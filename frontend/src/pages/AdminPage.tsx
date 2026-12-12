@@ -2,11 +2,12 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 
 import { api, ApiError } from '../api/client';
 import { koreanMessageForError } from '../api/errors';
-import type { BatchStatusResponse, InviteCodeCreatedResponse } from '../api/types';
+import type { BatchStatusResponse, InviteCodeCreatedResponse, InviteCodeResponse } from '../api/types';
 import { formatKst } from '../components/format';
 import {
   buttonPrimary,
   buttonSecondary,
+  buttonDanger,
   ErrorBanner,
   Field,
   InfoBanner,
@@ -47,11 +48,22 @@ async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
+/** Status badge for a server-side invite code entry (used wins over expired). */
+function inviteStatusBadge(item: InviteCodeResponse): { label: string; cls: string } {
+  if (item.used) return { label: '사용 완료', cls: 'border-slate-300 bg-slate-200 text-slate-700' };
+  if (item.expired) return { label: '만료됨', cls: 'border-amber-300 bg-amber-100 text-amber-800' };
+  return { label: '사용 가능', cls: 'border-green-300 bg-green-100 text-green-800' };
+}
+
 export function AdminPage() {
   const [issued, setIssued] = useState<InviteCodeCreatedResponse[]>([]);
   const [customHours, setCustomHours] = useState('72');
   const [issuing, setIssuing] = useState(false);
   const [copied, setCopied] = useState(false);
+
+  const [serverCodes, setServerCodes] = useState<InviteCodeResponse[]>([]);
+  const [codesLoading, setCodesLoading] = useState(true);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
 
   const [batchStatus, setBatchStatus] = useState<BatchStatusResponse | null>(null);
   const [batchLoading, setBatchLoading] = useState(true);
@@ -74,6 +86,20 @@ export function AdminPage() {
     }
     return status;
   }, []);
+
+  // Server-side list of ALL issued invite codes (masked codes only — the
+  // plaintext code is never returned by GET /api/admin/invite-codes).
+  const loadInviteCodes = useCallback(async () => {
+    const list = await api.get<InviteCodeResponse[]>('/api/admin/invite-codes');
+    if (mountedRef.current) setServerCodes(list);
+    return list;
+  }, []);
+
+  const refreshInviteCodes = useCallback(() => {
+    return loadInviteCodes().catch((err) => {
+      if (mountedRef.current) setError(koreanMessageForError(err));
+    });
+  }, [loadInviteCodes]);
 
   const stopPolling = useCallback(() => {
     pollGeneration.current += 1; // invalidate any in-flight poll callback
@@ -120,12 +146,20 @@ export function AdminPage() {
       .finally(() => {
         if (mountedRef.current) setBatchLoading(false);
       });
+    setCodesLoading(true);
+    loadInviteCodes()
+      .catch((err) => {
+        if (mountedRef.current) setError(koreanMessageForError(err));
+      })
+      .finally(() => {
+        if (mountedRef.current) setCodesLoading(false);
+      });
     // Cleanup the polling timer on unmount and block late setState calls.
     return () => {
       mountedRef.current = false;
       stopPolling();
     };
-  }, [loadStatus, stopPolling]);
+  }, [loadStatus, loadInviteCodes, stopPolling]);
 
   const issueInviteCode = async (hours: number) => {
     setError('');
@@ -138,10 +172,31 @@ export function AdminPage() {
       });
       setIssued((list) => [created, ...list]);
       setNotice('초대 코드가 발급되었습니다.');
+      // Reflect the new code in the server-side list below as well.
+      await refreshInviteCodes();
     } catch (err) {
       setError(koreanMessageForError(err));
     } finally {
       setIssuing(false);
+    }
+  };
+
+  // Revokes an UNUSED invite code. deletingId guards against double clicks;
+  // used codes never render a delete button in the first place.
+  const onDeleteInviteCode = async (id: number) => {
+    if (deletingId !== null) return; // a delete is already in flight
+    setError('');
+    setNotice('');
+    setDeletingId(id);
+    try {
+      await api.delete(`/api/admin/invite-codes/${id}`);
+      if (!mountedRef.current) return;
+      setNotice('초대 코드를 삭제했습니다.');
+      await refreshInviteCodes();
+    } catch (err) {
+      if (mountedRef.current) setError(koreanMessageForError(err));
+    } finally {
+      if (mountedRef.current) setDeletingId(null);
     }
   };
 
@@ -250,6 +305,62 @@ export function AdminPage() {
             ))}
             {copied && <InfoBanner tone="green" message="클립보드에 복사되었습니다." />}
           </div>
+        )}
+      </section>
+
+      <section
+        aria-label="발급된 초대 코드 목록"
+        className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-base font-bold text-slate-900">발급된 초대 코드 목록</h2>
+          <button
+            type="button"
+            className={buttonSecondary}
+            disabled={codesLoading || deletingId !== null}
+            onClick={() => void refreshInviteCodes()}
+          >
+            새로고침
+          </button>
+        </div>
+
+        {codesLoading && serverCodes.length === 0 ? (
+          <p className="text-sm text-slate-500">목록을 불러오는 중…</p>
+        ) : serverCodes.length === 0 ? (
+          <p className="text-sm text-slate-500">발급된 초대 코드가 없습니다.</p>
+        ) : (
+          <ul className="flex flex-col gap-2">
+            {serverCodes.map((item) => {
+              const badge = inviteStatusBadge(item);
+              return (
+                <li key={item.id} className="flex flex-col gap-2 rounded-lg bg-slate-50 p-3">
+                  <div className="flex items-center gap-2">
+                    <code className="min-w-0 flex-1 truncate text-sm font-semibold text-slate-900">
+                      {item.codeMasked}
+                    </code>
+                    <span
+                      className={`inline-block shrink-0 rounded-full border px-2.5 py-1 text-xs font-semibold ${badge.cls}`}
+                    >
+                      {badge.label}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs text-slate-500">만료: {formatKst(item.expiresAt)}</span>
+                    {!item.used && (
+                      <button
+                        type="button"
+                        className={`${buttonDanger} shrink-0`}
+                        disabled={deletingId !== null}
+                        onClick={() => void onDeleteInviteCode(item.id)}
+                      >
+                        {deletingId === item.id ? '삭제 중…' : '삭제'}
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
         )}
       </section>
 
