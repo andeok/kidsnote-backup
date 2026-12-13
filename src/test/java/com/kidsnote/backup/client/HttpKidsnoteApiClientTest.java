@@ -1160,4 +1160,151 @@ class HttpKidsnoteApiClientTest {
                 () -> client.fetchReportImages("sess-SECRET-A", "child-1"));
         assertEquals("Kidsnote albums feed returned HTTP 503", e2.getMessage());
     }
+
+    // ---------- kidsnote video backup (attached_video / attached_videos) ----------
+
+    @Test
+    void videoBackupDefaultsAreEnabledAndDownloadCapIs200MiB() {
+        BackupProperties defaults = new BackupProperties();
+        assertTrue(defaults.isKidsnoteIncludeVideos(), "videos are collected by default");
+        assertEquals(200L * 1024L * 1024L, defaults.getMaxDownloadBytes());
+        assertEquals(209715200L, defaults.getMaxDownloadBytes(),
+                "default download cap is 200 MiB = 209715200 bytes (covers videos)");
+    }
+
+    @Test
+    void singleAttachedVideoIsCollectedWithVideoNamespaceAlongsideImages() {
+        reportsBodiesByQuery.put(PAGE1_QUERY, """
+                {"results":[
+                  {"id":301,"created":"2026-05-20T15:30:00+09:00",
+                   "attached_images":[{"id":9001,"original":"http://127.0.0.1:1/cdn/pic.jpg","original_file_name":"PIC.jpg"}],
+                   "attached_video":{"id":7001,"original":"http://127.0.0.1:1/cdn/orig.mp4?sig=SECRET","high":"http://127.0.0.1:1/cdn/high.mp4","original_file_name":"clip.mp4"}},
+                  {"id":302,"created":"2026-05-19T10:00:00+09:00",
+                   "attached_video":{"id":"7002","high":"http://127.0.0.1:1/cdn/vid-high2.mov","url":"http://127.0.0.1:1/cdn/vid-url2.mov"}},
+                  {"id":303,"created":"2026-05-18T09:00:00Z",
+                   "attached_video":{"id":7003,"url":"http://127.0.0.1:1/cdn/only-url"}}
+                ],"next":null}
+                """);
+        albumsBodiesByQuery.put(PAGE1_QUERY, """
+                {"results":[
+                  {"id":401,"created":"2026-05-17T10:00:00+09:00",
+                   "attached_video":{"id":8001,"low":"http://127.0.0.1:1/cdn/album-vid"}}
+                ],"next":null}
+                """);
+
+        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-1");
+
+        assertEquals(5, images.size(), "1 report image + 3 report videos + 1 album video");
+
+        // the photo of item 301 is still collected first
+        assertEquals("report_9001", images.get(0).imageId());
+        assertEquals("PIC.jpg", images.get(0).originalFileName());
+
+        KidsnoteReportImage v1 = images.get(1);
+        assertEquals("report:301", v1.reportId());
+        assertEquals("report_vid_7001", v1.imageId(), "video namespace report_vid_ — never collides with report_");
+        assertEquals(URI.create("http://127.0.0.1:1/cdn/orig.mp4?sig=SECRET"), v1.imageUrl(),
+                "URL priority: original beats high");
+        assertEquals("clip.mp4", v1.originalFileName(), "original_file_name wins as file name");
+        assertEquals(java.time.Instant.parse("2026-05-20T06:30:00Z"), v1.takenAt());
+        assertFalse(v1.toString().contains("sig=SECRET"), "the signed video URL must be masked in toString()");
+        assertTrue(v1.imageId().matches("^[A-Za-z0-9_-]+$"), "video id must stay filesystem-safe");
+
+        KidsnoteReportImage v2 = images.get(2);
+        assertEquals("report_vid_7002", v2.imageId(), "string video id via asText()");
+        assertEquals(URI.create("http://127.0.0.1:1/cdn/vid-high2.mov"), v2.imageUrl(), "high beats url");
+        assertEquals("vid-high2.mov", v2.originalFileName(), "file name falls back to the URL path segment");
+
+        KidsnoteReportImage v3 = images.get(3);
+        assertEquals("report_vid_7003", v3.imageId());
+        assertEquals(URI.create("http://127.0.0.1:1/cdn/only-url"), v3.imageUrl(), "url is the third fallback");
+        assertEquals("only-url.mp4", v3.originalFileName(), "a name without any extension gets .mp4 appended");
+
+        KidsnoteReportImage av = images.get(4);
+        assertEquals("album:401", av.reportId());
+        assertEquals("album_vid_8001", av.imageId(), "album video namespace album_vid_");
+        assertEquals(URI.create("http://127.0.0.1:1/cdn/album-vid"), av.imageUrl(), "low is the last URL fallback");
+        assertEquals("album-vid.mp4", av.originalFileName(), "extensionless URL segment gets .mp4 appended");
+    }
+
+    @Test
+    void attachedVideosArrayIsCollectedAndDuplicateIdsWithSingleVideoAreDeduped() {
+        reportsBodiesByQuery.put(PAGE1_QUERY, """
+                {"results":[
+                  {"id":310,"created":"2026-05-20T15:30:00+09:00",
+                   "attached_video":{"id":7100,"original":"http://127.0.0.1:1/cdn/dup.mp4"},
+                   "attached_videos":[
+                     {"id":7100,"original":"http://127.0.0.1:1/cdn/dup.mp4"},
+                     {"id":7101,"original":"http://127.0.0.1:1/cdn/v2.mp4","original_file_name":"second.MOV"},
+                     {"id":"","original":"http://127.0.0.1:1/cdn/blank-id.mp4"},
+                     {"id":7102,"original":"ht tp://invalid uri"},
+                     {"original":"http://127.0.0.1:1/cdn/no-id.mp4"},
+                     "not-an-object"
+                   ]}
+                ],"next":null}
+                """);
+
+        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-1");
+
+        assertEquals(2, images.size(),
+                "blank id / invalid URI / missing id / non-object entries are skipped; the duplicate id is collected once");
+        assertEquals("report_vid_7100", images.get(0).imageId());
+        assertEquals("report_vid_7101", images.get(1).imageId());
+        assertEquals("second.MOV", images.get(1).originalFileName());
+        assertEquals(1, images.stream().filter(i -> i.imageId().equals("report_vid_7100")).count(),
+                "attached_video + attached_videos carrying the same id must yield exactly one entry");
+    }
+
+    @Test
+    void kidsnoteIncludeVideosFalseCollectsOnlyPhotos() {
+        properties.setKidsnoteIncludeVideos(false);
+        client = newClient(new HttpClientConfig().kidsnoteApiHttpClient(), new HttpClientConfig().cdnDownloadHttpClient());
+        reportsBodiesByQuery.put(PAGE1_QUERY, """
+                {"results":[
+                  {"id":320,"created":"2026-05-20T15:30:00+09:00",
+                   "attached_images":[{"id":9301,"original":"http://127.0.0.1:1/cdn/p.jpg"}],
+                   "attached_video":{"id":7301,"original":"http://127.0.0.1:1/cdn/v.mp4"},
+                   "attached_videos":[{"id":7302,"original":"http://127.0.0.1:1/cdn/v2.mp4"}]}
+                ],"next":null}
+                """);
+        albumsBodiesByQuery.put(PAGE1_QUERY, """
+                {"results":[
+                  {"id":420,"created":"2026-05-19T10:00:00+09:00",
+                   "attached_video":{"id":8301,"original":"http://127.0.0.1:1/cdn/av.mp4"}}
+                ],"next":null}
+                """);
+
+        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-1");
+
+        assertEquals(1, images.size(), "only the photo is collected when kidsnoteIncludeVideos=false");
+        assertEquals("report_9301", images.get(0).imageId());
+        assertTrue(images.stream().noneMatch(i -> i.imageId().contains("_vid_")),
+                "no video-namespaced entry may appear");
+    }
+
+    @Test
+    void sinceInclusiveFilterAppliesToVideoEntriesAsWell() {
+        reportsBodiesByQuery.put(PAGE1_QUERY, """
+                {"results":[
+                  {"id":330,"created":"2026-05-20T15:30:00+09:00",
+                   "attached_video":{"id":7401,"original":"http://127.0.0.1:1/cdn/new.mp4"}},
+                  {"id":331,"created":"2026-04-20T10:00:00+09:00",
+                   "attached_images":[{"id":9401,"original":"http://127.0.0.1:1/cdn/old.jpg"}],
+                   "attached_video":{"id":7402,"original":"http://127.0.0.1:1/cdn/old.mp4"}},
+                  {"id":332,"created":"2026-05-01T09:00:00+09:00",
+                   "attached_video":{"id":7403,"original":"http://127.0.0.1:1/cdn/at-since.mp4"}}
+                ],"next":null}
+                """);
+
+        List<KidsnoteReportImage> images = client.fetchReportImages("sess-SECRET-A", "child-1", SINCE);
+
+        assertEquals(2, images.size(),
+                "the pre-since item loses BOTH its video and its image; the at-since video is kept (inclusive bound)");
+        assertEquals("report_vid_7401", images.get(0).imageId());
+        assertEquals("report_vid_7403", images.get(1).imageId());
+        assertEquals(SINCE, images.get(1).takenAt(), "2026-05-01T09:00:00+09:00 == SINCE exactly -> kept");
+        assertTrue(images.stream().noneMatch(
+                        i -> i.imageId().equals("report_vid_7402") || i.imageId().equals("report_9401")),
+                "entries taken before sinceInclusive must be excluded (videos included)");
+    }
 }

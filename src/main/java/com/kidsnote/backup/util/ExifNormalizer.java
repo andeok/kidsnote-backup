@@ -6,6 +6,7 @@ import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -47,8 +48,13 @@ import com.kidsnote.backup.config.BackupProperties;
  * {@code ExifTagConstants} has no constant for tag 0x9011, so the TagInfo is
  * declared here.)</p>
  *
- * <p>Non-JPEG files (PNG/WebP/...) or unparsable EXIF never fail the
- * collection: a warning is logged and the file is passed through unchanged.</p>
+ * <p>Non-JPEG files (videos like {@code .mp4}/{@code .mov}, PNG/WebP/...) or
+ * unparsable EXIF never fail the collection: the file is passed through
+ * unchanged (bytes untouched, {@code false} returned) and its filesystem
+ * modification time is pinned to {@code takenAt} on a best-effort basis, so
+ * date-based fallbacks (file system ordering, Google Photos sync, ...) still
+ * see the capture time. The skip is logged at DEBUG to avoid log spam during
+ * bulk video collection.</p>
  */
 @Component
 public class ExifNormalizer {
@@ -78,7 +84,8 @@ public class ExifNormalizer {
      * @return {@code true} when the file was rewritten; {@code false} when
      *         the file is not a JPEG, is too large, has unparsable EXIF, or
      *         the rewrite failed (in all {@code false} cases the original
-     *         bytes are kept)
+     *         bytes are kept). Non-JPEG files additionally get their
+     *         {@code lastModifiedTime} pinned to {@code takenAt} (best effort).
      */
     public boolean normalize(Path file, Instant takenAt) {
         if (file == null || takenAt == null || !Files.isRegularFile(file)) {
@@ -91,7 +98,16 @@ public class ExifNormalizer {
                 return false;
             }
             if (!isJpeg(file)) {
-                log.warn("EXIF normalize skipped (not a JPEG): {}", file.getFileName());
+                // Videos / other non-JPEG files: keep the bytes untouched, but pin
+                // the filesystem mtime to takenAt so date-based consumers (file
+                // managers, Google Photos fallback, ...) still see the capture
+                // time. DEBUG level: bulk video collection must not spam the logs.
+                log.debug("EXIF normalize skipped (not a JPEG): {}", file.getFileName());
+                try {
+                    Files.setLastModifiedTime(file, FileTime.from(takenAt));
+                } catch (Exception ignored) {
+                    // best effort — never fail the collection over the mtime
+                }
                 return false;
             }
             String dateTimeOriginal = EXIF_DATE_TIME.format(takenAt);

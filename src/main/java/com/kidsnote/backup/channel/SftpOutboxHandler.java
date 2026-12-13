@@ -100,6 +100,12 @@ public class SftpOutboxHandler implements DeliveryChannelHandler {
             }
             // copy (never move) the staging original: it must survive for other channels
             Files.copy(stagingFile, tmp, StandardCopyOption.REPLACE_EXISTING);
+            // Preserve staging mtime best-effort (keeps video/non-JPEG takenAt timestamp)
+            try {
+                Files.setLastModifiedTime(tmp, Files.getLastModifiedTime(stagingFile));
+            } catch (IOException ignored) {
+                // best effort
+            }
             Files.move(tmp, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             log.info("Delivered photo {} to outbox target {} as {}", photo.photoId(), target.targetId(), fileName);
         } catch (DeliveryException e) {

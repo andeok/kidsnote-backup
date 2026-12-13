@@ -85,8 +85,12 @@ app:
     # https URLs resolving to public addresses (loopback/private/link-local/
     # multicast are blocked). Unit tests with a local HttpServer override to true.
     allow-local-urls: ${APP_ALLOW_LOCAL_URLS:false}
-    # Maximum accepted size of one downloaded image (bytes).
-    max-download-bytes: ${APP_MAX_DOWNLOAD_BYTES:52428800}
+    # Maximum accepted size of one downloaded media file (bytes). The 200 MiB
+    # cap (209715200) covers kidsnote videos, which are much larger than photos.
+    max-download-bytes: ${APP_MAX_DOWNLOAD_BYTES:209715200}
+    # Collect kidsnote videos (attached_video / attached_videos) in addition to
+    # photos. Videos use their own report_vid_ / album_vid_ id namespace.
+    kidsnote-include-videos: ${APP_KIDSNOTE_INCLUDE_VIDEOS:true}
     # Safety cap for kidsnote feed pagination: max pages fetched per feed
     # (reports/albums) in one collection run. `next` URLs pointing to another
     # origin are always rejected before any request is sent.

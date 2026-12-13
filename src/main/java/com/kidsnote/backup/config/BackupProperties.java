@@ -68,8 +68,22 @@ public class BackupProperties {
      */
     private boolean allowLocalUrls = false;
 
-    /** Maximum accepted size of one downloaded image (bytes, default 50MB). */
-    private long maxDownloadBytes = 50L * 1024L * 1024L;
+    /**
+     * Maximum accepted size of one downloaded media file (bytes, default
+     * 200 MiB = 209,715,200). The larger cap covers kidsnote videos
+     * ({@code attached_video}/{@code attached_videos}), which are typically
+     * far bigger than photos.
+     */
+    private long maxDownloadBytes = 200L * 1024L * 1024L;
+
+    /**
+     * Whether kidsnote videos ({@code attached_video} / {@code attached_videos})
+     * are collected in addition to photos (default {@code true},
+     * {@code kidsnote-include-videos}). Video entries get their own
+     * {@code report_vid_} / {@code album_vid_} id namespace so they can
+     * never collide with image ids.
+     */
+    private boolean kidsnoteIncludeVideos = true;
 
     /**
      * Safety cap for DRF-style {@code next} pagination: maximum number of
@@ -219,6 +233,14 @@ public class BackupProperties {
 
     public void setMaxDownloadBytes(long maxDownloadBytes) {
         this.maxDownloadBytes = maxDownloadBytes;
+    }
+
+    public boolean isKidsnoteIncludeVideos() {
+        return kidsnoteIncludeVideos;
+    }
+
+    public void setKidsnoteIncludeVideos(boolean kidsnoteIncludeVideos) {
+        this.kidsnoteIncludeVideos = kidsnoteIncludeVideos;
     }
 
     public int getKidsnoteMaxPagesPerFeed() {

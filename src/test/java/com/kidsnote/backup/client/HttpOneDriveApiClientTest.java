@@ -76,6 +76,7 @@ class HttpOneDriveApiClientTest {
     private final AtomicReference<String> lastSessionAuth = new AtomicReference<>();
     private final List<String> chunkRanges = new ArrayList<>();
     private final List<String> chunkAuths = new ArrayList<>();
+    private final List<String> chunkContentTypes = new ArrayList<>();
     private final List<byte[]> chunkBodies = new ArrayList<>();
 
     // stub controls
@@ -125,6 +126,7 @@ class HttpOneDriveApiClientTest {
             int index = chunkHits.getAndIncrement();
             chunkRanges.add(exchange.getRequestHeaders().getFirst("Content-Range"));
             chunkAuths.add(exchange.getRequestHeaders().getFirst("Authorization"));
+            chunkContentTypes.add(exchange.getRequestHeaders().getFirst("Content-Type"));
             chunkBodies.add(exchange.getRequestBody().readAllBytes());
             int status = index < stubChunkStatuses.length ? stubChunkStatuses[index] : 201;
             respond(exchange, status, "application/json", "{}".getBytes(StandardCharsets.UTF_8));
@@ -266,6 +268,45 @@ class HttpOneDriveApiClientTest {
         assertEquals("application/octet-stream", lastContentContentType.get());
         assertEquals(content.length, lastContentBody.get().length, "the whole file must be streamed");
         assertTrue(new String(lastContentBody.get(), StandardCharsets.UTF_8).contains("jpeg-bytes-0123456789"));
+    }
+
+    @Test
+    void videoFilesAreUploadedWithVideoContentTypeWhilePhotosKeepOctetStream() throws IOException {
+        // simple PUT path (<= 4 MiB): .mp4 / .mov get a video/* Content-Type
+        Path mp4 = tempDir.resolve("clip.mp4");
+        Files.write(mp4, "fake-mp4-bytes".getBytes(StandardCharsets.UTF_8));
+        client.uploadFile(ACCESS_TOKEN, "Kidsnote/2026-05", "clip.mp4", mp4);
+        assertEquals(1, contentHits.get());
+        assertEquals("video/mp4", lastContentContentType.get(), ".mp4 -> video/mp4");
+        assertEquals("Bearer " + ACCESS_TOKEN, lastContentAuth.get());
+
+        Path mov = tempDir.resolve("clip.mov");
+        Files.write(mov, new byte[] {1});
+        client.uploadFile(ACCESS_TOKEN, "Kidsnote/2026-05", "clip.mov", mov);
+        assertEquals("video/quicktime", lastContentContentType.get(), ".mov -> video/quicktime");
+
+        Path jpg = tempDir.resolve("photo.jpg");
+        Files.write(jpg, new byte[] {1});
+        client.uploadFile(ACCESS_TOKEN, "Kidsnote/2026-05", "photo.jpg", jpg);
+        assertEquals("application/octet-stream", lastContentContentType.get(),
+                "non-video files keep the octet-stream default");
+
+        // upload-session path (> threshold): chunk PUTs carry the video type too
+        HttpOneDriveApiClient small = smallClient(4, 10);
+        int contentHitsBefore = contentHits.get();
+        int sessionHitsBefore = sessionHits.get();
+        chunkHits.set(0);
+        chunkContentTypes.clear();
+        chunkRanges.clear();
+        stubChunkStatuses = new int[] {202, 202, 201}; // 25 bytes in 10-byte chunks = 3 chunks
+        Path bigVideo = tempDir.resolve("big-video.m4v");
+        Files.write(bigVideo, new byte[25]);
+        small.uploadFile(ACCESS_TOKEN, "Kidsnote/2026-06", "big-video.m4v", bigVideo);
+        assertEquals(contentHitsBefore, contentHits.get(), "session path must not use the simple PUT");
+        assertEquals(sessionHitsBefore + 1, sessionHits.get());
+        assertEquals(3, chunkHits.get());
+        assertTrue(chunkContentTypes.stream().allMatch("video/mp4"::equals),
+                ".m4v chunk PUTs must carry video/mp4: " + chunkContentTypes);
     }
 
     @Test

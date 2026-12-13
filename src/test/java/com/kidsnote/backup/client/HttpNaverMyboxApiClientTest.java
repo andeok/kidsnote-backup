@@ -227,6 +227,31 @@ class HttpNaverMyboxApiClientTest {
     }
 
     @Test
+    void videoUploadUsesVideoPartContentTypeInMultipart() throws IOException {
+        Path mp4 = tempDir.resolve("clip.mp4");
+        byte[] content = "mp4-video-bytes".getBytes(StandardCharsets.UTF_8);
+        Files.write(mp4, content);
+
+        client.uploadFile(PAT, "f-2026-05", mp4, "clip.mp4");
+
+        assertEquals(1, uploadHits.get());
+        assertTrue(lastUploadContentType.get().startsWith("multipart/form-data; boundary="));
+        String body = new String(lastUploadBody.get(), StandardCharsets.UTF_8);
+        assertTrue(body.contains("filename=\"clip.mp4\""));
+        assertTrue(body.contains("Content-Type: video/mp4"),
+                "the Filedata part of a .mp4 video must carry video/mp4, not octet-stream");
+        assertTrue(body.contains("mp4-video-bytes"));
+
+        // a photo keeps the octet-stream part type
+        Path jpg = tempDir.resolve("photo.jpg");
+        Files.write(jpg, new byte[] {1});
+        client.uploadFile(PAT, "f-2026-05", jpg, "photo.jpg");
+        String body2 = new String(lastUploadBody.get(), StandardCharsets.UTF_8);
+        assertTrue(body2.contains("Content-Type: application/octet-stream"),
+                "non-video files keep the octet-stream part type");
+    }
+
+    @Test
     void uploadUrlIsGuardedAgainstSsrf() throws IOException {
         Path file = tempDir.resolve("p.jpg");
         Files.write(file, new byte[] {1});

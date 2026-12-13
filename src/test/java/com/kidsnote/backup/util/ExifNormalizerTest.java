@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.awt.image.BufferedImage;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 
 import org.apache.commons.imaging.Imaging;
@@ -73,6 +74,25 @@ class ExifNormalizerTest {
         assertFalse(applied, "non-JPEG must not be rewritten");
         org.junit.jupiter.api.Assertions.assertArrayEquals(pngBytes, Files.readAllBytes(png),
                 "original bytes must be preserved");
+    }
+
+    @Test
+    void nonJpegVideoKeepsBytesReturnsFalseAndPinsMtimeToTakenAt() throws Exception {
+        Path mp4 = tempDir.resolve("clip.mp4");
+        // mock mp4 bytes (ftyp box header) — not a JPEG (FF D8 FF)
+        byte[] videoBytes = new byte[] {0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'm', 'p', '4', '2', 0x00, 0x01, 0x02};
+        Files.write(mp4, videoBytes);
+        Files.setLastModifiedTime(mp4, FileTime.from(Instant.parse("2020-01-01T00:00:00Z")));
+
+        Instant takenAt = Instant.parse("2026-05-20T06:30:00Z");
+        boolean applied = normalizer.normalize(mp4, takenAt);
+
+        assertFalse(applied, "non-JPEG (video) must not be rewritten — the return contract is unchanged");
+        org.junit.jupiter.api.Assertions.assertArrayEquals(videoBytes, Files.readAllBytes(mp4),
+                "video bytes must be preserved untouched");
+        assertEquals(takenAt, Files.getLastModifiedTime(mp4).toInstant(),
+                "lastModifiedTime must be pinned to takenAt so filesystem / Google-Photos date fallbacks survive");
+        assertFalse(Files.exists(tempDir.resolve("clip.mp4.exif.tmp")), "no temp file may be left behind");
     }
 
     @Test

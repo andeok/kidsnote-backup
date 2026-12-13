@@ -21,6 +21,7 @@ import com.kidsnote.backup.channel.DeliveryException;
 import com.kidsnote.backup.channel.ErrorCategory;
 import com.kidsnote.backup.config.BackupProperties;
 import com.kidsnote.backup.util.BatchInterruptedException;
+import com.kidsnote.backup.util.ContentTypes;
 import com.kidsnote.backup.util.UrlSafety;
 
 import tools.jackson.databind.JsonNode;
@@ -147,6 +148,9 @@ public class HttpOneDriveApiClient implements OneDriveApiClient {
     @Override
     public void uploadFile(String accessToken, String remoteFolderPath, String fileName, Path localFile) {
         String encodedPath = encodeRemotePath(remoteFolderPath, fileName);
+        // Video files (.mp4/.mov/...) get a video/* Content-Type; everything
+        // else stays application/octet-stream. Body is always streamed.
+        String contentType = ContentTypes.forFileName(fileName);
         long size;
         try {
             size = Files.size(localFile);
@@ -155,21 +159,21 @@ public class HttpOneDriveApiClient implements OneDriveApiClient {
         }
 
         if (size <= simpleUploadMaxBytes) {
-            uploadSimple(accessToken, encodedPath, localFile);
+            uploadSimple(accessToken, encodedPath, localFile, contentType);
         } else {
-            uploadViaSession(accessToken, encodedPath, localFile, size);
+            uploadViaSession(accessToken, encodedPath, localFile, size, contentType);
         }
     }
 
     // ---------- simple upload (<= 4 MiB) ----------
 
-    private void uploadSimple(String accessToken, String encodedPath, Path localFile) {
+    private void uploadSimple(String accessToken, String encodedPath, Path localFile, String contentType) {
         HttpRequest request;
         try {
             request = HttpRequest.newBuilder(URI.create(graphBaseUrl + "/me/drive/root:/" + encodedPath + ":/content"))
                     .timeout(UPLOAD_TIMEOUT)
                     .header("Authorization", "Bearer " + accessToken)
-                    .header("Content-Type", "application/octet-stream")
+                    .header("Content-Type", contentType)
                     .PUT(HttpRequest.BodyPublishers.ofFile(localFile)) // streaming, never loaded into memory
                     .build();
         } catch (IOException e) {
@@ -183,7 +187,8 @@ public class HttpOneDriveApiClient implements OneDriveApiClient {
 
     // ---------- upload session (> 4 MiB) ----------
 
-    private void uploadViaSession(String accessToken, String encodedPath, Path localFile, long size) {
+    private void uploadViaSession(String accessToken, String encodedPath, Path localFile, long size,
+            String contentType) {
         // 1) create the upload session
         ObjectNode sessionBody = objectMapper.createObjectNode();
         ObjectNode item = sessionBody.putObject("item");
@@ -234,6 +239,7 @@ public class HttpOneDriveApiClient implements OneDriveApiClient {
                 long end = start + chunkLength - 1;
                 HttpRequest chunkRequest = HttpRequest.newBuilder(uploadUri)
                         .timeout(UPLOAD_TIMEOUT)
+                        .header("Content-Type", contentType)
                         .header("Content-Range", "bytes " + start + "-" + end + "/" + size)
                         .PUT(HttpRequest.BodyPublishers.ofByteArray(chunk))
                         .build();

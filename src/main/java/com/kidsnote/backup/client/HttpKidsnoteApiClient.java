@@ -75,7 +75,11 @@ import tools.jackson.databind.ObjectMapper;
  *       {@code GET /api/v1_2/children/{childId}/albums/?page_size=20}
  *       (ids prefixed {@code album:}, 404 tolerated); each page is
  *       {@code {"results":[{"id":..,"created":..,"attached_images":[{"id":..,"original":..,"original_file_name":..}]}],"next":..}}
- *       and {@code next} is either a URL/relative reference or a BARE
+ *       and — when {@code kidsnote-include-videos} is on — each entry may also carry
+ *       {@code attached_video} (single object) or {@code attached_videos} (array)
+ *       with {@code id/original/high/url/low/original_file_name}; videos are collected
+ *       under their own {@code report_vid_}/{@code album_vid_} id namespaces.
+ *       {@code next} is either a URL/relative reference or a BARE
  *       continuation token (page number / cursor / date string), which is
  *       re-attached to the initial page URL as {@code ?page=...}; either
  *       form is followed only while it resolves to the SAME
@@ -105,6 +109,10 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
     // with the other feed in the DB UNIQUE(source_id, image_id) key.
     private static final String REPORT_IMAGE_ID_PREFIX = "report_";
     private static final String ALBUM_IMAGE_ID_PREFIX = "album_";
+    // Video-id namespaces: dedicated prefixes so a video id can NEVER collide
+    // with an image id (report_/album_) in the DB UNIQUE(source_id, image_id) key.
+    private static final String REPORT_VIDEO_ID_PREFIX = "report_vid_";
+    private static final String ALBUM_VIDEO_ID_PREFIX = "album_vid_";
     /** Child-id whitelist (M-2): a safe URL path segment, nothing else. */
     private static final Pattern CHILD_ID_PATTERN = Pattern.compile("^[A-Za-z0-9_-]+$");
     /** URI scheme detector (RFC 3986): {@code scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"}. */
@@ -122,6 +130,7 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
     private final long maxDownloadBytes;
     private final int maxPagesPerFeed;
     private final int backfillMaxPagesPerFeed;
+    private final boolean includeVideos;
 
     public HttpKidsnoteApiClient(
             @Qualifier("kidsnoteApiHttpClient") HttpClient kidsnoteApiHttpClient,
@@ -140,6 +149,7 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
         this.maxDownloadBytes = properties.getMaxDownloadBytes();
         this.maxPagesPerFeed = Math.max(1, properties.getKidsnoteMaxPagesPerFeed());
         this.backfillMaxPagesPerFeed = Math.max(1, properties.getKidsnoteBackfillMaxPagesPerFeed());
+        this.includeVideos = properties.isKidsnoteIncludeVideos();
     }
 
     @Override
@@ -300,12 +310,12 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
                 : Math.max(1, backfillMaxPagesPerFeed);
         List<KidsnoteReportImage> result = new ArrayList<>();
         result.addAll(fetchFeed(sessionId, childId, REPORTS_FEED_LABEL, REPORTS_SUFFIX, REPORT_ID_PREFIX,
-                REPORT_IMAGE_ID_PREFIX, false, sinceInclusive, maxPages));
+                REPORT_IMAGE_ID_PREFIX, REPORT_VIDEO_ID_PREFIX, false, sinceInclusive, maxPages));
         // Some institutions do not use the album feature: a 404 there is
         // tolerated as an empty feed (302/401/403/text/html still raise
         // SessionExpiredException inside fetchFeed via ensureSessionAlive).
         result.addAll(fetchFeed(sessionId, childId, ALBUMS_FEED_LABEL, ALBUMS_SUFFIX, ALBUM_ID_PREFIX,
-                ALBUM_IMAGE_ID_PREFIX, true, sinceInclusive, maxPages));
+                ALBUM_IMAGE_ID_PREFIX, ALBUM_VIDEO_ID_PREFIX, true, sinceInclusive, maxPages));
         return result;
     }
 
@@ -330,8 +340,8 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
      *                  used only in the HTTP-status error message
      */
     private List<KidsnoteReportImage> fetchFeed(String sessionId, String childId, String feedLabel,
-            String pathSuffix, String reportIdPrefix, String imageIdPrefix, boolean tolerateNotFound,
-            Instant sinceInclusive, int maxPages) {
+            String pathSuffix, String reportIdPrefix, String imageIdPrefix, String videoIdPrefix,
+            boolean tolerateNotFound, Instant sinceInclusive, int maxPages) {
         List<KidsnoteReportImage> result = new ArrayList<>();
         URI initial = uri(CHILD_FEED_PREFIX + childId + pathSuffix);
         // Infinite-loop guard: a repeated `next` (e.g. the same bare token
@@ -354,7 +364,8 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
                 throw new KidsnoteApiException("Kidsnote " + feedLabel + " feed returned HTTP " + status);
             }
             JsonNode root = parseJson(response.body());
-            boolean allDatedItemsOlderThanSince = parseFeedPage(root, reportIdPrefix, imageIdPrefix, result, sinceInclusive);
+            boolean allDatedItemsOlderThanSince =
+                    parseFeedPage(root, reportIdPrefix, imageIdPrefix, videoIdPrefix, result, sinceInclusive);
             if (allDatedItemsOlderThanSince) {
                 // Backfill early stop: the feed is newest-first, so once a page
                 // has dated entries and every one of them is older than
@@ -423,17 +434,20 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
     }
 
     /**
-     * Parses one DRF page: {@code results[]} with {@code attached_images[]}.
-     * When {@code sinceInclusive} is non-null, entries whose {@code takenAt}
-     * is strictly before the bound are excluded from {@code out}.
+     * Parses one DRF page: {@code results[]} with {@code attached_images[]} and,
+     * when {@code includeVideos} is on, {@code attached_video} (single object)
+     * / {@code attached_videos} (array). When {@code sinceInclusive} is
+     * non-null, entries whose {@code takenAt} is strictly before the bound are
+     * excluded from {@code out} — the filter is item-level ({@code takenAt}),
+     * so it applies to videos exactly as it does to images.
      *
      * @return {@code true} when {@code sinceInclusive} is non-null AND the page
      *         had at least one dated entry AND every dated entry is older than
      *         {@code sinceInclusive} (signal for the caller to stop following
      *         {@code next} early)
      */
-    private static boolean parseFeedPage(JsonNode root, String reportIdPrefix, String imageIdPrefix,
-            List<KidsnoteReportImage> out, Instant sinceInclusive) {
+    private boolean parseFeedPage(JsonNode root, String reportIdPrefix, String imageIdPrefix,
+            String videoIdPrefix, List<KidsnoteReportImage> out, Instant sinceInclusive) {
         JsonNode results = root.path("results");
         if (!results.isArray()) {
             return false;
@@ -463,42 +477,116 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
                 continue;
             }
             JsonNode images = item.path("attached_images");
-            if (!images.isArray()) {
-                continue;
+            if (images.isArray()) {
+                for (JsonNode image : images) {
+                    String imageId = textOrNull(image, "id"); // number or string
+                    if (imageId == null || imageId.isBlank()) {
+                        continue; // skip malformed entries without echoing them
+                    }
+                    String url = textOrNull(image, "original");
+                    if (url == null || url.isBlank()) {
+                        url = textOrNull(image, "large");
+                    }
+                    if (url == null || url.isBlank()) {
+                        url = textOrNull(image, "high");
+                    }
+                    if (url == null || url.isBlank()) {
+                        url = textOrNull(image, "url");
+                    }
+                    if (url == null || url.isBlank()) {
+                        continue;
+                    }
+                    URI imageUrl;
+                    try {
+                        imageUrl = URI.create(url);
+                    } catch (IllegalArgumentException e) {
+                        continue; // never echo the signed URL
+                    }
+                    String fileName = textOrNull(image, "original_file_name");
+                    if (fileName == null || fileName.isBlank()) {
+                        fileName = lastPathSegment(imageUrl);
+                    }
+                    // M-1: namespaced, filesystem-safe image id (report_ / album_).
+                    out.add(new KidsnoteReportImage(reportId, imageIdPrefix + imageId, imageUrl, takenAt, fileName));
+                }
             }
-            for (JsonNode image : images) {
-                String imageId = textOrNull(image, "id"); // number or string
-                if (imageId == null || imageId.isBlank()) {
-                    continue; // skip malformed entries without echoing them
-                }
-                String url = textOrNull(image, "original");
-                if (url == null || url.isBlank()) {
-                    url = textOrNull(image, "large");
-                }
-                if (url == null || url.isBlank()) {
-                    url = textOrNull(image, "high");
-                }
-                if (url == null || url.isBlank()) {
-                    url = textOrNull(image, "url");
-                }
-                if (url == null || url.isBlank()) {
-                    continue;
-                }
-                URI imageUrl;
-                try {
-                    imageUrl = URI.create(url);
-                } catch (IllegalArgumentException e) {
-                    continue; // never echo the signed URL
-                }
-                String fileName = textOrNull(image, "original_file_name");
-                if (fileName == null || fileName.isBlank()) {
-                    fileName = lastPathSegment(imageUrl);
-                }
-                // M-1: namespaced, filesystem-safe image id (report_ / album_).
-                out.add(new KidsnoteReportImage(reportId, imageIdPrefix + imageId, imageUrl, takenAt, fileName));
+            if (includeVideos) {
+                collectVideos(item, reportId, videoIdPrefix, takenAt, out);
             }
         }
         return sinceInclusive != null && sawDatedItem && allDatedItemsBeforeSince;
+    }
+
+    /**
+     * Collects the videos of one feed entry: the single-object
+     * {@code attached_video} field and/or the {@code attached_videos} array.
+     * {@code seenVideoIds} deduplicates ids within the same item, so an id
+     * present in both fields is collected only once.
+     */
+    private static void collectVideos(JsonNode item, String reportId, String videoIdPrefix,
+            Instant takenAt, List<KidsnoteReportImage> out) {
+        Set<String> seenVideoIds = new HashSet<>();
+        JsonNode singleVideo = item.get("attached_video");
+        if (singleVideo != null && singleVideo.isObject()) {
+            addVideo(singleVideo, reportId, videoIdPrefix, takenAt, seenVideoIds, out);
+        }
+        JsonNode videoList = item.get("attached_videos");
+        if (videoList != null && videoList.isArray()) {
+            for (JsonNode video : videoList) {
+                if (video != null && video.isObject()) {
+                    addVideo(video, reportId, videoIdPrefix, takenAt, seenVideoIds, out);
+                }
+            }
+        }
+    }
+
+    /**
+     * Parses one video entry with the same safety rules as images: blank ids
+     * and unparseable URLs are skipped silently (signed URLs are never
+     * echoed), and the id is namespaced with the video prefix so it cannot
+     * collide with image ids.
+     */
+    private static void addVideo(JsonNode video, String reportId, String videoIdPrefix,
+            Instant takenAt, Set<String> seenVideoIds, List<KidsnoteReportImage> out) {
+        String videoId = textOrNull(video, "id"); // number or string
+        if (videoId == null || videoId.isBlank()) {
+            return; // skip malformed entries without echoing them
+        }
+        if (seenVideoIds.contains(videoId)) {
+            return; // duplicate id within the same item (attached_video + attached_videos)
+        }
+        String url = textOrNull(video, "original");
+        if (url == null || url.isBlank()) {
+            url = textOrNull(video, "high");
+        }
+        if (url == null || url.isBlank()) {
+            url = textOrNull(video, "url");
+        }
+        if (url == null || url.isBlank()) {
+            url = textOrNull(video, "low");
+        }
+        if (url == null || url.isBlank()) {
+            return;
+        }
+        URI videoUrl;
+        try {
+            videoUrl = URI.create(url);
+        } catch (IllegalArgumentException e) {
+            return; // never echo the signed URL
+        }
+        String fileName = textOrNull(video, "original_file_name");
+        if (fileName == null || fileName.isBlank()) {
+            fileName = lastPathSegment(videoUrl);
+        }
+        if (fileName == null || fileName.isBlank()) {
+            fileName = "video.mp4";
+        }
+        if (fileName.indexOf('.') < 0) {
+            fileName = fileName + ".mp4"; // no extension at all -> default to mp4
+        }
+        // Video namespace (report_vid_ / album_vid_): can never collide with image ids.
+        seenVideoIds.add(videoId);
+        out.add(new KidsnoteReportImage(reportId, videoIdPrefix + videoId, videoUrl, takenAt, fileName));
     }
 
     /**

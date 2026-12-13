@@ -21,6 +21,7 @@ import com.kidsnote.backup.channel.DeliveryException;
 import com.kidsnote.backup.channel.ErrorCategory;
 import com.kidsnote.backup.config.BackupProperties;
 import com.kidsnote.backup.util.BatchInterruptedException;
+import com.kidsnote.backup.util.ContentTypes;
 import com.kidsnote.backup.util.UrlSafety;
 
 import tools.jackson.databind.JsonNode;
@@ -63,6 +64,8 @@ public class HttpNaverMyboxApiClient implements NaverMyboxApiClient {
     static final int MAX_CACHE_ENTRIES = 1_000;
 
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
+    /** Extended timeout for single-request video/large-file multipart uploads (up to 200 MiB). */
+    private static final Duration UPLOAD_TIMEOUT = Duration.ofSeconds(300);
 
     private final HttpClient httpClient;
     private final String baseUrl;
@@ -161,12 +164,15 @@ public class HttpNaverMyboxApiClient implements NaverMyboxApiClient {
             throw new DeliveryException(ErrorCategory.RETRYABLE, e.getMessage());
         }
         String boundary = "----kidsnote-" + UUID.randomUUID().toString().replace("-", "");
+        // Video files (.mp4/.mov/...) are sent with a video/* part Content-Type;
+        // everything else stays application/octet-stream.
+        String partContentType = ContentTypes.forFileName(fileName);
         HttpRequest uploadRequest;
         try {
             uploadRequest = HttpRequest.newBuilder(uploadUri)
-                    .timeout(REQUEST_TIMEOUT)
+                    .timeout(UPLOAD_TIMEOUT)
                     .header("Content-Type", "multipart/form-data; boundary=" + boundary)
-                    .POST(multipartPublisher(boundary, sanitizeFileName(fileName), file))
+                    .POST(multipartPublisher(boundary, sanitizeFileName(fileName), file, partContentType))
                     .build();
         } catch (IllegalArgumentException e) {
             throw new DeliveryException(ErrorCategory.RETRYABLE, "Naver MYBOX upload request could not be built");
@@ -236,11 +242,11 @@ public class HttpNaverMyboxApiClient implements NaverMyboxApiClient {
                 "Naver MYBOX request failed (status " + status + ")");
     }
 
-    private static HttpRequest.BodyPublisher multipartPublisher(String boundary, String fileName, Path file)
-            throws IOException {
+    private static HttpRequest.BodyPublisher multipartPublisher(String boundary, String fileName, Path file,
+            String partContentType) throws IOException {
         byte[] prefix = ("--" + boundary + "\r\n"
                 + "Content-Disposition: form-data; name=\"Filedata\"; filename=\"" + fileName + "\"\r\n"
-                + "Content-Type: application/octet-stream\r\n\r\n").getBytes(StandardCharsets.UTF_8);
+                + "Content-Type: " + partContentType + "\r\n\r\n").getBytes(StandardCharsets.UTF_8);
         byte[] suffix = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
         return HttpRequest.BodyPublishers.concat(
                 HttpRequest.BodyPublishers.ofByteArray(prefix),
