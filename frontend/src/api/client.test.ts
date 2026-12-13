@@ -96,6 +96,21 @@ describe('api client (CSRF + credentials + errors)', () => {
     setUnauthorizedHandler(null);
   });
 
+  it('does not invoke the unauthorized handler for external KIDSNOTE_AUTH_FAILED 401 errors', async () => {
+    setXsrfCookie('tok');
+    const handler = vi.fn();
+    setUnauthorizedHandler(handler);
+    stubFetch(() => errorReply('KIDSNOTE_AUTH_FAILED', 401, 'Kidsnote authentication failed'));
+    const err = (await api
+      .post('/api/sources/preview-children', { kidsnoteUsername: 'parent', kidsnotePassword: 'wrong' })
+      .catch((e) => e)) as ApiError;
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(401);
+    expect(err.code).toBe('KIDSNOTE_AUTH_FAILED');
+    expect(handler).not.toHaveBeenCalled();
+    setUnauthorizedHandler(null);
+  });
+
   it('returns undefined for 204 No Content', async () => {
     setXsrfCookie('t');
     stubFetch(() => ({ status: 204 }));

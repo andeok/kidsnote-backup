@@ -73,6 +73,9 @@ async function ensureCsrfToken(): Promise<void> {
   await csrfWarmup;
 }
 
+/** 401 codes that represent external/credential errors, NOT service session expiry. */
+const NON_SESSION_401_CODES = new Set(['AUTH_FAILED', 'KIDSNOTE_AUTH_FAILED']);
+
 type UnauthorizedHandler = () => void;
 let unauthorizedHandler: UnauthorizedHandler | null = null;
 
@@ -157,7 +160,17 @@ export async function apiFetch<T>(path: string, options: ApiRequestOptions = {})
 
   if (response.status === 401) {
     const parsed = await parseErrorBody(response);
-    if (unauthorizedHandler && path !== '/api/auth/login') unauthorizedHandler();
+    // Only service-session expiry (e.g. UNAUTHORIZED) should clear the logged-in
+    // user and bounce to /login. External Kidsnote auth failures
+    // (KIDSNOTE_AUTH_FAILED) and login credential failures (AUTH_FAILED) must
+    // stay on the current page so the caller can show the error banner.
+    if (
+      unauthorizedHandler &&
+      path !== '/api/auth/login' &&
+      !NON_SESSION_401_CODES.has(parsed.code)
+    ) {
+      unauthorizedHandler();
+    }
     throw new ApiError(401, parsed.code, parsed.message);
   }
   if (!response.ok) {
