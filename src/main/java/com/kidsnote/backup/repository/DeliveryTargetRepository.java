@@ -86,6 +86,17 @@ public class DeliveryTargetRepository {
     }
 
     /**
+     * Returns all targets of one channel type in one lifecycle status
+     * (e.g. every ACTIVE {@code SFTP_OUTBOX} target for the outbox drain
+     * monitor), ordered by {@code target_id}.
+     */
+    public List<DeliveryTarget> findByChannelTypeAndStatus(ChannelType channelType, TargetStatus status) {
+        return jdbcTemplate.query(
+                "SELECT " + COLUMNS + " FROM delivery_targets WHERE channel_type = ? AND status = ? ORDER BY target_id",
+                ROW_MAPPER, channelType.dbValue(), status.dbValue());
+    }
+
+    /**
      * Returns the targets subscribed to the given source whose subscription
      * is enabled ({@code subscriptions.enabled = 1}).
      */

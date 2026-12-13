@@ -25,13 +25,16 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 
+import com.kidsnote.backup.config.BackupProperties;
 import com.kidsnote.backup.domain.TargetStatus;
 import com.kidsnote.backup.domain.User;
+import com.kidsnote.backup.repository.UserRepository;
 import com.kidsnote.backup.service.WebhookAlertService.AlertProvider;
 import com.kidsnote.backup.service.WebhookAlertService.AlertWebhookStatus;
 import com.kidsnote.backup.service.WebhookAlertService.AlertWebhookTestResult;
 import com.kidsnote.backup.service.WebhookAlertService.ResolvedWebhook;
 import com.kidsnote.backup.util.CryptoContexts;
+import com.kidsnote.backup.util.CryptoService;
 import com.kidsnote.backup.web.ApiException;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -374,6 +377,185 @@ class WebhookAlertServiceTest extends ServiceTestSupport {
         assertDoesNotThrow(
                 () -> service.notifyTargetFailed(user.userId(), "l", "SFTP_OUTBOX", TargetStatus.QUOTA_FULL));
         assertEquals(2, hits.get());
+    }
+
+    // ---------- batch notifications: backup completed / outbox drained ----------
+
+    /** Captures dispatches without any network: records provider/event/message. */
+    private static final class CapturingAlertService extends WebhookAlertService {
+        final List<AlertProvider> providers = new CopyOnWriteArrayList<>();
+        final List<String> events = new CopyOnWriteArrayList<>();
+        final List<String> messages = new CopyOnWriteArrayList<>();
+
+        CapturingAlertService(UserRepository userRepository, CryptoService cryptoService, BackupProperties properties) {
+            super(userRepository, cryptoService, properties,
+                    HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build(),
+                    new ObjectMapper());
+        }
+
+        @Override
+        void dispatch(ResolvedWebhook webhook, String eventType, String message) {
+            providers.add(webhook.provider());
+            events.add(eventType);
+            messages.add(message);
+        }
+    }
+
+    /** Stores an encrypted webhook URL directly (bypasses the save-time SSRF guard on purpose). */
+    private void storeWebhook(User user, String url) {
+        userRepository.updateAlertWebhookUrl(user.userId(), CryptoContexts.encrypt(cryptoService, url));
+    }
+
+    @Test
+    void notifyBackupCompletedAndOutboxDrainedUseProviderSpecificPayloadsAndExactMessages() throws Exception {
+        CapturingAlertService capturing = new CapturingAlertService(userRepository, cryptoService, properties);
+        User user = insertUser("b1");
+        record Case(String url, AlertProvider provider) {
+        }
+        List<Case> cases = List.of(
+                new Case("https://discord.com/api/webhooks/123/SECRET-A", AlertProvider.DISCORD),
+                new Case("https://hooks.slack.com/services/T00/B00/SECRET-B", AlertProvider.SLACK),
+                new Case("https://api.telegram.org/bot123:ABC/sendMessage?chat_id=42", AlertProvider.TELEGRAM),
+                new Case("https://hooks.example.com/SECRET-C", AlertProvider.GENERIC));
+
+        for (Case c : cases) {
+            storeWebhook(user, c.url());
+            capturing.notifyBackupCompleted(user.userId(), "우리 아이 앨범", 4);
+            capturing.notifyOutboxDrained(user.userId(), "집 NAS", 9);
+        }
+
+        assertEquals(8, capturing.events.size());
+        for (int i = 0; i < cases.size(); i++) {
+            Case c = cases.get(i);
+            String backupMsg = capturing.messages.get(i * 2);
+            String drainMsg = capturing.messages.get(i * 2 + 1);
+
+            assertEquals(c.provider(), capturing.providers.get(i * 2));
+            assertEquals("BACKUP_COMPLETED", capturing.events.get(i * 2));
+            assertEquals("[키즈노트 백업] 새 사진 4장 백업이 완료되었습니다 (우리 아이 앨범).", backupMsg);
+            assertEquals("OUTBOX_DRAINED", capturing.events.get(i * 2 + 1));
+            assertEquals("[키즈노트 백업] 기기 동기화가 완료되어 Outbox가 비워졌습니다 (채널: 집 NAS, 동기화 파일: 9장).", drainMsg);
+
+            // provider-specific JSON payload carries the message in the right field
+            JsonNode backupBody = objectMapper.readTree(
+                    capturing.buildBody(c.provider(), capturing.events.get(i * 2), backupMsg));
+            switch (c.provider()) {
+                case DISCORD -> {
+                    assertEquals(backupMsg, backupBody.get("content").asText());
+                    assertNull(backupBody.get("text"));
+                }
+                case SLACK, TELEGRAM -> {
+                    assertEquals(backupMsg, backupBody.get("text").asText());
+                    assertNull(backupBody.get("content"));
+                }
+                case GENERIC -> {
+                    assertEquals("BACKUP_COMPLETED", backupBody.get("event").asText());
+                    assertEquals(backupMsg, backupBody.get("message").asText());
+                    assertEquals(backupMsg, backupBody.get("text").asText());
+                    assertEquals(backupMsg, backupBody.get("content").asText());
+                }
+            }
+            // the webhook URL token must never leak into the message
+            assertFalse(backupMsg.contains("SECRET"));
+            assertFalse(drainMsg.contains("SECRET"));
+        }
+    }
+
+    @Test
+    void notifyBackupCompletedSanitizesControlCharsAndCapsLabelAt60Chars() {
+        CapturingAlertService capturing = new CapturingAlertService(userRepository, cryptoService, properties);
+        User user = insertUser("b2");
+        storeWebhook(user, "https://discord.com/api/webhooks/1/T");
+
+        String longLabel = "라벨".repeat(50) + "\n\r\t"; // 100 chars + control chars
+        capturing.notifyBackupCompleted(user.userId(), longLabel, 1);
+        assertEquals(1, capturing.messages.size());
+        String msg = capturing.messages.get(0);
+        assertFalse(msg.contains("\n"), "control chars must be stripped");
+        // safeLabel caps the cleaned label at 60 chars ("라벨" x 30)
+        assertEquals("[키즈노트 백업] 새 사진 1장 백업이 완료되었습니다 (" + "라벨".repeat(30) + ").", msg);
+
+        capturing.notifyBackupCompleted(user.userId(), null, 2);
+        assertTrue(capturing.messages.get(1).contains("(미지정)"), "blank label falls back to 미지정");
+    }
+
+    @Test
+    void notifyMethodsAreNoOpWithoutWebhookOrWithNonPositiveCounts() {
+        CapturingAlertService capturing = new CapturingAlertService(userRepository, cryptoService, properties);
+        User user = insertUser("b3");
+
+        // no webhook configured -> complete no-op
+        capturing.notifyBackupCompleted(user.userId(), "l", 5);
+        capturing.notifyOutboxDrained(user.userId(), "t", 5);
+        assertTrue(capturing.events.isEmpty());
+
+        storeWebhook(user, "https://discord.com/api/webhooks/1/T");
+        // non-positive counts never send, even with a configured webhook
+        capturing.notifyBackupCompleted(user.userId(), "l", 0);
+        capturing.notifyBackupCompleted(user.userId(), "l", -3);
+        capturing.notifyOutboxDrained(user.userId(), "t", 0);
+        capturing.notifyOutboxDrained(user.userId(), "t", -1);
+        assertTrue(capturing.events.isEmpty());
+    }
+
+    @Test
+    void notifyMethodsNeverPropagateDispatchFailures() {
+        WebhookAlertService throwing = new WebhookAlertService(userRepository, cryptoService, properties,
+                HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build(), objectMapper) {
+            @Override
+            void dispatch(ResolvedWebhook webhook, String eventType, String message) {
+                throw new IllegalStateException("boom");
+            }
+        };
+        User user = insertUser("b4");
+        storeWebhook(user, "https://discord.com/api/webhooks/1/T");
+
+        assertDoesNotThrow(() -> throwing.notifyBackupCompleted(user.userId(), "l", 3));
+        assertDoesNotThrow(() -> throwing.notifyOutboxDrained(user.userId(), "t", 3));
+    }
+
+    @Test
+    void notifyBackupCompletedAndOutboxDrainedAgainstStubSendAndIsolateFailures() {
+        User user = insertUser("b5");
+
+        // no webhook configured -> no HTTP call, no exception
+        assertDoesNotThrow(() -> service.notifyBackupCompleted(user.userId(), "l", 3));
+        assertDoesNotThrow(() -> service.notifyOutboxDrained(user.userId(), "t", 3));
+        assertEquals(0, hits.get());
+
+        service.updateWebhookUrl(user.userId(), base + "/hook/" + TOKEN);
+
+        service.notifyBackupCompleted(user.userId(), "우리 아이", 3);
+        assertEquals(1, hits.get());
+        assertTrue(bodies.get(0).contains("BACKUP_COMPLETED"));
+        assertTrue(bodies.get(0).contains("새 사진 3장 백업이 완료되었습니다"));
+        assertTrue(bodies.get(0).contains("우리 아이"));
+        assertFalse(bodies.get(0).contains(TOKEN));
+
+        service.notifyOutboxDrained(user.userId(), "내 NAS", 7);
+        assertEquals(2, hits.get());
+        assertTrue(bodies.get(1).contains("OUTBOX_DRAINED"));
+        assertTrue(bodies.get(1).contains("기기 동기화가 완료되어 Outbox가 비워졌습니다"));
+        assertTrue(bodies.get(1).contains("내 NAS"));
+        assertTrue(bodies.get(1).contains("동기화 파일: 7장"));
+        assertFalse(bodies.get(1).contains(TOKEN));
+
+        // non-positive counts -> no HTTP call even with a configured webhook
+        service.notifyBackupCompleted(user.userId(), "l", 0);
+        service.notifyOutboxDrained(user.userId(), "t", -1);
+        assertEquals(2, hits.get());
+
+        // dispatch failure (500) -> still no exception
+        stubStatus = 500;
+        assertDoesNotThrow(() -> service.notifyBackupCompleted(user.userId(), "l", 2));
+        assertDoesNotThrow(() -> service.notifyOutboxDrained(user.userId(), "t", 2));
+        assertEquals(4, hits.get());
+
+        // unreachable server -> still no exception
+        server.stop(0);
+        server = null;
+        assertDoesNotThrow(() -> service.notifyBackupCompleted(user.userId(), "l", 2));
+        assertDoesNotThrow(() -> service.notifyOutboxDrained(user.userId(), "t", 2));
     }
 
     @Test

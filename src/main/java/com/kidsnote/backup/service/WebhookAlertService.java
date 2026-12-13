@@ -47,7 +47,8 @@ import tools.jackson.databind.ObjectMapper;
  *       never leak the token-bearing URL to another host, and no cookie is
  *       ever attached;</li>
  *   <li>batch notifications ({@link #notifySourceExpired} /
- *       {@link #notifyTargetFailed}) are best-effort: ANY failure is fully
+ *       {@link #notifyTargetFailed} / {@link #notifyBackupCompleted} /
+ *       {@link #notifyOutboxDrained}) are best-effort: ANY failure is fully
  *       isolated and only a static WARN line is logged.</li>
  * </ul>
  */
@@ -189,6 +190,33 @@ public class WebhookAlertService {
         notifyBestEffort(ownerUserId, "SOURCE_EXPIRED",
                 "[키즈노트 백업] 키즈노트 세션이 만료되었습니다 (" + safeLabel(sourceLabel)
                         + "). 웹 대시보드에서 재인증해 주세요.");
+    }
+
+    /**
+     * Best-effort batch alert: a backup run finished and collected new photos.
+     * A non-positive {@code photosCollected} (regular run without new photos)
+     * never sends anything. Any failure is fully isolated.
+     */
+    public void notifyBackupCompleted(long ownerUserId, String sourceSummary, int photosCollected) {
+        if (photosCollected <= 0) {
+            return;
+        }
+        notifyBestEffort(ownerUserId, "BACKUP_COMPLETED",
+                "[키즈노트 백업] 새 사진 " + photosCollected + "장 백업이 완료되었습니다 (" + safeLabel(sourceSummary) + ").");
+    }
+
+    /**
+     * Best-effort batch alert: an SFTP_OUTBOX target folder went from
+     * non-empty to empty (the syncing device drained it). A non-positive
+     * {@code drainedCount} never sends anything. Any failure is fully isolated.
+     */
+    public void notifyOutboxDrained(long ownerUserId, String targetLabel, int drainedCount) {
+        if (drainedCount <= 0) {
+            return;
+        }
+        notifyBestEffort(ownerUserId, "OUTBOX_DRAINED",
+                "[키즈노트 백업] 기기 동기화가 완료되어 Outbox가 비워졌습니다 (채널: " + safeLabel(targetLabel)
+                        + ", 동기화 파일: " + drainedCount + "장).");
     }
 
     /**

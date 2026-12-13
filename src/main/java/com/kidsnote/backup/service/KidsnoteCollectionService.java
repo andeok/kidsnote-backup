@@ -5,6 +5,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
@@ -62,6 +63,22 @@ public class KidsnoteCollectionService {
 
     /** Maximum length of a sanitized staging file name (H-3). */
     private static final int MAX_STAGING_FILE_NAME_LENGTH = 120;
+
+    /**
+     * Per-source collection result with at least one newly collected photo.
+     * Carries the owning user so batch-level alerts can be grouped per owner
+     * (multi-user isolation: one user's counts never leak into another's alert).
+     */
+    public record SourceCollectedCount(long ownerUserId, String sourceLabel, int photosCollected) {
+    }
+
+    /**
+     * Detailed collection report: the legacy {@link CollectionSummary}
+     * counters plus one {@link SourceCollectedCount} entry per ACTIVE source
+     * that collected at least one new photo.
+     */
+    public record CollectionReport(CollectionSummary summary, List<SourceCollectedCount> collectedSources) {
+    }
 
     private final KidsnoteSourceRepository sourceRepository;
     private final DeliveryTargetRepository targetRepository;
@@ -137,12 +154,28 @@ public class KidsnoteCollectionService {
      * (admin manual backfill run), the kidsnote feed is fetched with that
      * bound so only entries taken at or after the instant are collected;
      * {@code null} keeps the legacy incremental behavior.
+     *
+     * <p>Behavior-identical to {@link #collectActiveSourcesDetailed(Instant)};
+     * only the summary counters are returned.</p>
      */
     public CollectionSummary collectActiveSources(Instant sinceInclusive) {
+        return collectActiveSourcesDetailed(sinceInclusive).summary();
+    }
+
+    /**
+     * Detailed variant of {@link #collectActiveSources(Instant)}: in addition
+     * to the {@link CollectionSummary} counters, returns one
+     * {@link SourceCollectedCount} per ACTIVE source whose processing
+     * collected at least one new photo ({@code collected > 0}), tagged with
+     * the owning user so callers can group per-owner alerts without mixing
+     * different users' collections.
+     */
+    public CollectionReport collectActiveSourcesDetailed(Instant sinceInclusive) {
         int sourcesVisited = 0;
         int photosCollected = 0;
         int sourcesExpired = 0;
         int sourcesFailed = 0;
+        List<SourceCollectedCount> collectedSources = new ArrayList<>();
         try {
             Files.createDirectories(stagingDir);
         } catch (IOException e) {
@@ -162,7 +195,12 @@ public class KidsnoteCollectionService {
             first = false;
             sourcesVisited++;
             try {
-                photosCollected += processSource(source, sinceInclusive);
+                int collected = processSource(source, sinceInclusive);
+                photosCollected += collected;
+                if (collected > 0) {
+                    collectedSources.add(
+                            new SourceCollectedCount(source.ownerUserId(), source.label(), collected));
+                }
             } catch (SessionExpiredException e) {
                 // AGENTS.md 4장 시나리오 #1: mark EXPIRED, isolate, continue with next source.
                 sourceRepository.updateStatus(source.sourceId(), SourceStatus.EXPIRED);
@@ -190,7 +228,9 @@ public class KidsnoteCollectionService {
                         source.sourceId(), e.getClass().getSimpleName());
             }
         }
-        return new CollectionSummary(sourcesVisited, photosCollected, sourcesExpired, sourcesFailed);
+        return new CollectionReport(
+                new CollectionSummary(sourcesVisited, photosCollected, sourcesExpired, sourcesFailed),
+                List.copyOf(collectedSources));
     }
 
     private int processSource(KidsnoteSource source, Instant sinceInclusive) {

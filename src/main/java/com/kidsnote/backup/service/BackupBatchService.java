@@ -2,10 +2,15 @@ package com.kidsnote.backup.service;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 import jakarta.annotation.PreDestroy;
 
@@ -39,18 +44,16 @@ public class BackupBatchService {
     private final PhotoDeliveryService deliveryService;
     private final StagingCleanupService cleanupService;
     private final Clock clock;
+    /** Nullable: legacy constructors delegate with null = no backup-completed alerts. */
+    private final WebhookAlertService webhookAlertService;
 
-    @org.springframework.beans.factory.annotation.Autowired
+    /** Legacy constructor kept for the existing unit tests — no alert webhook (no-op). */
     public BackupBatchService(
             KidsnoteCollectionService collectionService,
             PhotoDeliveryService deliveryService,
             StagingCleanupService cleanupService,
             Clock clock) {
-        this(collectionService, deliveryService, cleanupService, clock, Executors.newSingleThreadExecutor(runnable -> {
-            Thread thread = new Thread(runnable, "kidsnote-manual-batch");
-            thread.setDaemon(true);
-            return thread;
-        }));
+        this(collectionService, deliveryService, cleanupService, clock, defaultManualExecutor(), null);
     }
 
     /** Test-visible constructor: lets tests inject an executor that rejects submissions. */
@@ -60,11 +63,41 @@ public class BackupBatchService {
             StagingCleanupService cleanupService,
             Clock clock,
             ExecutorService manualExecutor) {
+        this(collectionService, deliveryService, cleanupService, clock, manualExecutor, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public BackupBatchService(
+            KidsnoteCollectionService collectionService,
+            PhotoDeliveryService deliveryService,
+            StagingCleanupService cleanupService,
+            Clock clock,
+            WebhookAlertService webhookAlertService) {
+        this(collectionService, deliveryService, cleanupService, clock, defaultManualExecutor(), webhookAlertService);
+    }
+
+    /** Test-visible constructor: injects both the manual executor and the alert service. */
+    BackupBatchService(
+            KidsnoteCollectionService collectionService,
+            PhotoDeliveryService deliveryService,
+            StagingCleanupService cleanupService,
+            Clock clock,
+            ExecutorService manualExecutor,
+            WebhookAlertService webhookAlertService) {
         this.collectionService = collectionService;
         this.deliveryService = deliveryService;
         this.cleanupService = cleanupService;
         this.clock = clock;
         this.manualExecutor = manualExecutor;
+        this.webhookAlertService = webhookAlertService;
+    }
+
+    private static ExecutorService defaultManualExecutor() {
+        return Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "kidsnote-manual-batch");
+            thread.setDaemon(true);
+            return thread;
+        });
     }
 
     /** SPEC.md 5.1: weekdays 15:00 and 18:00 KST. */
@@ -179,11 +212,63 @@ public class BackupBatchService {
 
     private BatchRunSummary doRunBatch(Instant sinceInclusive) {
         Instant startedAt = clock.instant();
-        CollectionSummary collection = collectionService.collectActiveSources(sinceInclusive);
+        KidsnoteCollectionService.CollectionReport report =
+                collectionService.collectActiveSourcesDetailed(sinceInclusive);
         DeliverySummary delivery = deliveryService.deliverDueJobs();
         CleanupSummary cleanup = cleanupService.cleanup();
+        // Only AFTER delivery and cleanup finished: alert each owner about the
+        // new photos collected from THEIR OWN sources (multi-user isolation).
+        notifyBackupCompletedPerOwner(report.collectedSources());
         Instant finishedAt = clock.instant();
-        return new BatchRunSummary(true, startedAt, finishedAt, collection, delivery, cleanup);
+        return new BatchRunSummary(true, startedAt, finishedAt, report.summary(), delivery, cleanup);
+    }
+
+    /**
+     * Groups the per-source collected counts by owning user (first-seen order
+     * preserved) and sends one {@code BACKUP_COMPLETED} alert per owner with
+     * only that owner's sources/counts. A run with zero collected photos
+     * sends nothing. Any failure is additionally isolated here so the batch
+     * summary is never affected (the alert service itself is already
+     * best-effort).
+     */
+    private void notifyBackupCompletedPerOwner(
+            List<KidsnoteCollectionService.SourceCollectedCount> collectedSources) {
+        if (webhookAlertService == null || collectedSources == null || collectedSources.isEmpty()) {
+            return;
+        }
+        Map<Long, List<KidsnoteCollectionService.SourceCollectedCount>> byOwner = new LinkedHashMap<>();
+        for (KidsnoteCollectionService.SourceCollectedCount entry : collectedSources) {
+            byOwner.computeIfAbsent(entry.ownerUserId(), key -> new ArrayList<>()).add(entry);
+        }
+        for (Map.Entry<Long, List<KidsnoteCollectionService.SourceCollectedCount>> entry : byOwner.entrySet()) {
+            try {
+                List<KidsnoteCollectionService.SourceCollectedCount> sources = entry.getValue();
+                int totalPhotos = sources.stream()
+                        .mapToInt(KidsnoteCollectionService.SourceCollectedCount::photosCollected)
+                        .sum();
+                String sourceSummary;
+                if (sources.size() == 1) {
+                    sourceSummary = sources.get(0).sourceLabel();
+                } else {
+                    sourceSummary = sources.stream()
+                            .map(source -> {
+                                String label = source.sourceLabel();
+                                String display = (label == null || label.isBlank()) ? "미지정" : label.trim();
+                                return display + " " + source.photosCollected() + "장";
+                            })
+                            .collect(Collectors.joining(", "));
+                }
+                webhookAlertService.notifyBackupCompleted(entry.getKey(), sourceSummary, totalPhotos);
+            } catch (Throwable t) {
+                // Extra defense on top of the best-effort alert service:
+                // a notification failure must never change the batch summary.
+                if (t instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                log.warn("Backup-completed notification for user {} was not delivered (isolated): {}",
+                        entry.getKey(), t.getClass().getSimpleName());
+            }
+        }
     }
 
     /** Snapshot for the admin status endpoint. */

@@ -96,3 +96,9 @@ app:
     # Feeds are newest-first, so a page whose dated entries are all older than
     # sinceDate ends pagination early.
     kidsnote-backfill-max-pages-per-feed: 50
+    # Outbox drain monitor: polls ACTIVE SFTP_OUTBOX targets every
+    # outbox-monitor-delay-ms and sends the owner a messenger alert when the
+    # outbox folder went from non-empty to empty (device sync finished).
+    # Set outbox-monitor-enabled to false to disable the poll entirely.
+    outbox-monitor-enabled: true
+    outbox-monitor-delay-ms: 60000

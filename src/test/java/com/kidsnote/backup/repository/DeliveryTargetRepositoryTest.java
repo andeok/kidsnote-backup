@@ -99,6 +99,31 @@ class DeliveryTargetRepositoryTest extends RepositoryTestSupport {
     }
 
     @Test
+    void findByChannelTypeAndStatusFiltersAndOrdersByTargetId() {
+        User alice = insertUser("alice");
+        User bob = insertUser("bob");
+        DeliveryTarget t1 = insertTarget(alice.userId(), ChannelType.SFTP_OUTBOX, TargetStatus.ACTIVE);
+        DeliveryTarget t2 = insertTarget(alice.userId(), ChannelType.NAVER_MYBOX, TargetStatus.ACTIVE);
+        DeliveryTarget t3 = insertTarget(bob.userId(), ChannelType.SFTP_OUTBOX, TargetStatus.ACTIVE);
+        DeliveryTarget t4 = insertTarget(alice.userId(), ChannelType.SFTP_OUTBOX, TargetStatus.PAUSED);
+
+        List<DeliveryTarget> activeOutbox =
+                deliveryTargetRepository.findByChannelTypeAndStatus(ChannelType.SFTP_OUTBOX, TargetStatus.ACTIVE);
+        assertEquals(List.of(t1.targetId(), t3.targetId()),
+                activeOutbox.stream().map(DeliveryTarget::targetId).toList(),
+                "only ACTIVE SFTP_OUTBOX targets, ordered by target_id");
+
+        assertEquals(List.of(t4.targetId()),
+                deliveryTargetRepository.findByChannelTypeAndStatus(ChannelType.SFTP_OUTBOX, TargetStatus.PAUSED)
+                        .stream().map(DeliveryTarget::targetId).toList());
+        assertEquals(List.of(t2.targetId()),
+                deliveryTargetRepository.findByChannelTypeAndStatus(ChannelType.NAVER_MYBOX, TargetStatus.ACTIVE)
+                        .stream().map(DeliveryTarget::targetId).toList());
+        assertTrue(deliveryTargetRepository
+                .findByChannelTypeAndStatus(ChannelType.TELEGRAM, TargetStatus.ACTIVE).isEmpty());
+    }
+
+    @Test
     void statusTransitionsAndDelete() {
         User alice = insertUser("alice");
         DeliveryTarget target = insertTarget(alice.userId(), ChannelType.SFTP_OUTBOX);

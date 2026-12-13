@@ -7,12 +7,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -27,6 +30,7 @@ import com.kidsnote.backup.domain.ChannelType;
 import com.kidsnote.backup.domain.DeliveryJobStatus;
 import com.kidsnote.backup.domain.DeliveryTarget;
 import com.kidsnote.backup.domain.KidsnoteSource;
+import com.kidsnote.backup.domain.SourceStatus;
 import com.kidsnote.backup.domain.User;
 import com.kidsnote.backup.util.ExifNormalizer;
 
@@ -69,6 +73,11 @@ class BackupBatchServiceTest extends ServiceTestSupport {
     }
 
     private BackupBatchService newBatchService(FakeKidsnoteApiClient fake, RecordingSleeper sleeper) {
+        return newBatchService(fake, sleeper, null);
+    }
+
+    private BackupBatchService newBatchService(
+            KidsnoteApiClient fake, RecordingSleeper sleeper, WebhookAlertService webhookAlertService) {
         KidsnoteCollectionService collection = new KidsnoteCollectionService(
                 sourceRepository, targetRepository, photoRepository, jobRepository,
                 fake, cryptoService, new ExifNormalizer(properties), properties, sleeper, transactionManager(), clock);
@@ -77,7 +86,48 @@ class BackupBatchServiceTest extends ServiceTestSupport {
         PhotoDeliveryService delivery = new PhotoDeliveryService(
                 jobRepository, photoRepository, targetRepository, registry, cryptoService, properties, clock);
         StagingCleanupService cleanup = new StagingCleanupService(photoRepository, jobRepository, properties, clock);
-        return new BackupBatchService(collection, delivery, cleanup, clock);
+        return new BackupBatchService(collection, delivery, cleanup, clock,
+                Executors.newSingleThreadExecutor(), webhookAlertService);
+    }
+
+    /** Records {@code notifyBackupCompleted} calls without any network. */
+    static class RecordingWebhookAlertService extends WebhookAlertService {
+        record BackupCall(long ownerUserId, String sourceSummary, int photosCollected) {
+        }
+
+        final List<BackupCall> backupCalls = new CopyOnWriteArrayList<>();
+
+        RecordingWebhookAlertService() {
+            super(null, null, null,
+                    HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build(),
+                    new tools.jackson.databind.ObjectMapper());
+        }
+
+        @Override
+        public void notifyBackupCompleted(long ownerUserId, String sourceSummary, int photosCollected) {
+            backupCalls.add(new BackupCall(ownerUserId, sourceSummary, photosCollected));
+        }
+    }
+
+    /** Always throws — verifies the batch summary is unaffected by alert failures. */
+    static final class ThrowingWebhookAlertService extends RecordingWebhookAlertService {
+        @Override
+        public void notifyBackupCompleted(long ownerUserId, String sourceSummary, int photosCollected) {
+            throw new IllegalStateException("boom");
+        }
+    }
+
+    private static KidsnoteReportImage image(String reportId, String imageId, String fileName) {
+        return new KidsnoteReportImage(reportId, imageId,
+                URI.create("https://cdn.example.com/" + imageId + ".jpg"),
+                Instant.parse("2026-05-20T06:30:00Z"), fileName);
+    }
+
+    private KidsnoteSource insertLabeledSource(long ownerUserId, String label, String childId, String sessionId) {
+        return sourceRepository.insert(new KidsnoteSource(
+                0, ownerUserId, label,
+                cryptoService.encrypt(childId), cryptoService.encrypt(sessionId),
+                SourceStatus.ACTIVE, null, null));
     }
 
     @Test
@@ -175,5 +225,122 @@ class BackupBatchServiceTest extends ServiceTestSupport {
                 "the rejection must be rethrown to the caller (-> 500/409 handling upstream)");
         assertFalse(batch.status().running(), "running lock must be released again after the rejection");
         assertNull(batch.status().lastSummary());
+    }
+
+    // ---------- backup-completed webhook alerts (per-owner isolation) ----------
+
+    @Test
+    void backupCompletedAlertSentToOwnerAfterDeliveryAndCleanupWhenPhotosCollected() {
+        User user = insertUser("u1");
+        KidsnoteSource source = insertSource(user.userId(), "childB", "sessB");
+        DeliveryTarget sftp = insertTarget(user.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"out\"}");
+        subscriptionRepository.upsert(source.sourceId(), sftp.targetId(), true);
+
+        var fake = new KidsnoteCollectionServiceTest.FakeKidsnoteApiClient();
+        fake.imagesByChild.put("childB", List.of(image("r1", "img1", "A.jpg"), image("r1", "img2", "B.jpg")));
+
+        RecordingWebhookAlertService webhook = new RecordingWebhookAlertService();
+        BatchRunSummary summary = newBatchService(fake, new RecordingSleeper(), webhook).runBatch();
+
+        assertTrue(summary.executed());
+        assertEquals(2, summary.collection().photosCollected());
+        assertEquals(2, summary.delivery().succeeded(), "delivery ran before the alert");
+        assertEquals(1, webhook.backupCalls.size());
+        var call = webhook.backupCalls.get(0);
+        assertEquals(user.userId(), call.ownerUserId());
+        assertEquals(2, call.photosCollected());
+        assertEquals(source.label(), call.sourceSummary(), "single source -> its label is the summary");
+    }
+
+    @Test
+    void noBackupCompletedAlertWhenNothingWasCollected() {
+        User user = insertUser("u1");
+        KidsnoteSource source = insertSource(user.userId(), "childB", "sessB");
+        DeliveryTarget sftp = insertTarget(user.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"out\"}");
+        subscriptionRepository.upsert(source.sourceId(), sftp.targetId(), true);
+
+        var fake = new KidsnoteCollectionServiceTest.FakeKidsnoteApiClient(); // no images
+        RecordingWebhookAlertService webhook = new RecordingWebhookAlertService();
+        BatchRunSummary summary = newBatchService(fake, new RecordingSleeper(), webhook).runBatch();
+
+        assertTrue(summary.executed());
+        assertEquals(0, summary.collection().photosCollected());
+        assertTrue(webhook.backupCalls.isEmpty(), "a regular run with 0 new photos must never alert");
+    }
+
+    @Test
+    void backupCompletedAlertsAreIsolatedPerOwnerAcrossUsers() {
+        User userA = insertUser("ua");
+        User userB = insertUser("ub");
+        KidsnoteSource sourceA = insertSource(userA.userId(), "childA", "sessA");
+        KidsnoteSource sourceB = insertSource(userB.userId(), "childB", "sessB");
+        DeliveryTarget targetA = insertTarget(userA.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"outA\"}");
+        DeliveryTarget targetB = insertTarget(userB.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"outB\"}");
+        subscriptionRepository.upsert(sourceA.sourceId(), targetA.targetId(), true);
+        subscriptionRepository.upsert(sourceB.sourceId(), targetB.targetId(), true);
+
+        var fake = new KidsnoteCollectionServiceTest.FakeKidsnoteApiClient();
+        fake.imagesByChild.put("childA", List.of(image("rA", "a1", "A1.jpg"), image("rA", "a2", "A2.jpg")));
+        fake.imagesByChild.put("childB", List.of(
+                image("rB", "b1", "B1.jpg"), image("rB", "b2", "B2.jpg"), image("rB", "b3", "B3.jpg")));
+
+        RecordingWebhookAlertService webhook = new RecordingWebhookAlertService();
+        BatchRunSummary summary = newBatchService(fake, new RecordingSleeper(), webhook).runBatch();
+
+        assertEquals(5, summary.collection().photosCollected());
+        assertEquals(2, webhook.backupCalls.size(), "one alert per owning user");
+
+        var callA = webhook.backupCalls.stream()
+                .filter(c -> c.ownerUserId() == userA.userId()).findFirst().orElseThrow();
+        assertEquals(2, callA.photosCollected(), "user A must only see A's own 2 collected photos");
+        assertEquals(sourceA.label(), callA.sourceSummary());
+
+        var callB = webhook.backupCalls.stream()
+                .filter(c -> c.ownerUserId() == userB.userId()).findFirst().orElseThrow();
+        assertEquals(3, callB.photosCollected(), "user B must only see B's own 3 collected photos");
+        assertEquals(sourceB.label(), callB.sourceSummary());
+    }
+
+    @Test
+    void multipleSourcesOfOneOwnerAreAggregatedIntoASingleAlert() {
+        User user = insertUser("u1");
+        KidsnoteSource first = insertLabeledSource(user.userId(), "첫째 아이", "childA", "sessA");
+        KidsnoteSource second = insertLabeledSource(user.userId(), "둘째 아이", "childB", "sessB");
+        DeliveryTarget sftp = insertTarget(user.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"out\"}");
+        subscriptionRepository.upsert(first.sourceId(), sftp.targetId(), true);
+        subscriptionRepository.upsert(second.sourceId(), sftp.targetId(), true);
+
+        var fake = new KidsnoteCollectionServiceTest.FakeKidsnoteApiClient();
+        fake.imagesByChild.put("childA", List.of(image("rA", "a1", "A1.jpg"), image("rA", "a2", "A2.jpg")));
+        fake.imagesByChild.put("childB", List.of(image("rB", "b1", "B1.jpg")));
+
+        RecordingWebhookAlertService webhook = new RecordingWebhookAlertService();
+        BatchRunSummary summary = newBatchService(fake, new RecordingSleeper(), webhook).runBatch();
+
+        assertEquals(3, summary.collection().photosCollected());
+        assertEquals(1, webhook.backupCalls.size(), "one aggregated alert for the single owner");
+        var call = webhook.backupCalls.get(0);
+        assertEquals(user.userId(), call.ownerUserId());
+        assertEquals(3, call.photosCollected());
+        assertEquals("첫째 아이 2장, 둘째 아이 1장", call.sourceSummary(),
+                "multiple sources -> 'label N장, label M장' (source_id order)");
+    }
+
+    @Test
+    void throwingAlertServiceDoesNotAffectTheBatchSummary() {
+        User user = insertUser("u1");
+        KidsnoteSource source = insertSource(user.userId(), "childB", "sessB");
+        DeliveryTarget sftp = insertTarget(user.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"out\"}");
+        subscriptionRepository.upsert(source.sourceId(), sftp.targetId(), true);
+
+        var fake = new KidsnoteCollectionServiceTest.FakeKidsnoteApiClient();
+        fake.imagesByChild.put("childB", List.of(image("r1", "img1", "A.jpg")));
+
+        BatchRunSummary summary = newBatchService(fake, new RecordingSleeper(), new ThrowingWebhookAlertService())
+                .runBatch();
+
+        assertTrue(summary.executed(), "alert failure must not break the batch");
+        assertEquals(1, summary.collection().photosCollected());
+        assertEquals(1, summary.delivery().succeeded());
     }
 }

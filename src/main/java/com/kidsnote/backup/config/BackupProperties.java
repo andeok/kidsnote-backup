@@ -87,6 +87,20 @@ public class BackupProperties {
      */
     private int kidsnoteBackfillMaxPagesPerFeed = 50;
 
+    /**
+     * Whether the outbox drain monitor ({@code @Scheduled} poll over ACTIVE
+     * {@code SFTP_OUTBOX} targets that alerts when a device synced the outbox
+     * empty) is active. Default {@code true}
+     * ({@code app.backup.outbox-monitor-enabled}).
+     */
+    private boolean outboxMonitorEnabled = true;
+
+    /**
+     * Poll interval AND initial delay of the outbox drain monitor (ms,
+     * default 60,000 = {@code app.backup.outbox-monitor-delay-ms}).
+     */
+    private long outboxMonitorDelayMs = 60_000L;
+
     public Path getStagingDir() {
         return stagingDir;
     }
@@ -221,6 +235,22 @@ public class BackupProperties {
 
     public void setKidsnoteBackfillMaxPagesPerFeed(int kidsnoteBackfillMaxPagesPerFeed) {
         this.kidsnoteBackfillMaxPagesPerFeed = kidsnoteBackfillMaxPagesPerFeed;
+    }
+
+    public boolean isOutboxMonitorEnabled() {
+        return outboxMonitorEnabled;
+    }
+
+    public void setOutboxMonitorEnabled(boolean outboxMonitorEnabled) {
+        this.outboxMonitorEnabled = outboxMonitorEnabled;
+    }
+
+    public long getOutboxMonitorDelayMs() {
+        return outboxMonitorDelayMs;
+    }
+
+    public void setOutboxMonitorDelayMs(long outboxMonitorDelayMs) {
+        this.outboxMonitorDelayMs = outboxMonitorDelayMs;
     }
 
     @Override
