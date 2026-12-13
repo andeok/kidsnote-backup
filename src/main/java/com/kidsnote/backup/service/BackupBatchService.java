@@ -171,17 +171,37 @@ public class BackupBatchService {
      *         batch is already running (caller should answer 409)
      */
     public boolean triggerManualRunAsync(Instant sinceInclusive) {
+        return submitLocked(() -> doRunBatch(sinceInclusive), "Manual batch run");
+    }
+
+    /**
+     * Asynchronous per-source manual trigger (user self-service backup):
+     * shares the SAME {@code running} lock and single background thread as
+     * the scheduled and admin batches, so the three can never overlap. Only
+     * {@code sourceId} is collected (bounded by {@code sinceInclusive},
+     * {@code null} = incremental); delivery and cleanup then process all due
+     * jobs exactly like a normal batch, followed by the per-owner
+     * backup-completed alert and the {@code lastSummary} update.
+     *
+     * @return {@code true} when the run was started; {@code false} when a
+     *         batch is already running (caller should answer 409)
+     */
+    public boolean triggerManualSourceRunAsync(long sourceId, Instant sinceInclusive) {
+        return submitLocked(() -> doRunSingleSource(sourceId, sinceInclusive), "Manual source backup run");
+    }
+
+    private boolean submitLocked(java.util.function.Supplier<BatchRunSummary> work, String description) {
         if (!running.compareAndSet(false, true)) {
             return false;
         }
         try {
             manualExecutor.submit(() -> {
                 try {
-                    lastSummary.set(doRunBatch(sinceInclusive));
+                    lastSummary.set(work.get());
                 } catch (RuntimeException e) {
                     // Never leak exception details (they can embed channel error content):
                     // class name only, same pattern as the batch services.
-                    log.error("Manual batch run failed ({})", e.getClass().getSimpleName());
+                    log.error("{} failed ({})", description, e.getClass().getSimpleName());
                 } finally {
                     running.set(false);
                 }
@@ -212,8 +232,16 @@ public class BackupBatchService {
 
     private BatchRunSummary doRunBatch(Instant sinceInclusive) {
         Instant startedAt = clock.instant();
-        KidsnoteCollectionService.CollectionReport report =
-                collectionService.collectActiveSourcesDetailed(sinceInclusive);
+        return finishRun(startedAt, collectionService.collectActiveSourcesDetailed(sinceInclusive));
+    }
+
+    private BatchRunSummary doRunSingleSource(long sourceId, Instant sinceInclusive) {
+        Instant startedAt = clock.instant();
+        return finishRun(startedAt, collectionService.collectSingleSourceDetailed(sourceId, sinceInclusive));
+    }
+
+    /** Shared tail of every run: deliver -> cleanup -> per-owner alerts -> summary. */
+    private BatchRunSummary finishRun(Instant startedAt, KidsnoteCollectionService.CollectionReport report) {
         DeliverySummary delivery = deliveryService.deliverDueJobs();
         CleanupSummary cleanup = cleanupService.cleanup();
         // Only AFTER delivery and cleanup finished: alert each owner about the

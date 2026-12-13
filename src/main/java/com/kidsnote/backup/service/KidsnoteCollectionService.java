@@ -171,17 +171,8 @@ public class KidsnoteCollectionService {
      * different users' collections.
      */
     public CollectionReport collectActiveSourcesDetailed(Instant sinceInclusive) {
-        int sourcesVisited = 0;
-        int photosCollected = 0;
-        int sourcesExpired = 0;
-        int sourcesFailed = 0;
-        List<SourceCollectedCount> collectedSources = new ArrayList<>();
-        try {
-            Files.createDirectories(stagingDir);
-        } catch (IOException e) {
-            throw new IllegalStateException("Cannot create staging directory", e);
-        }
-
+        ensureStagingDir();
+        CollectionAccumulator acc = new CollectionAccumulator();
         List<KidsnoteSource> sources = sourceRepository.findByStatus(SourceStatus.ACTIVE);
         boolean first = true;
         for (KidsnoteSource source : sources) {
@@ -193,44 +184,93 @@ public class KidsnoteCollectionService {
                 sleepRandom(properties.getSourceDelayMinMs(), properties.getSourceDelayMaxMs());
             }
             first = false;
-            sourcesVisited++;
-            try {
-                int collected = processSource(source, sinceInclusive);
-                photosCollected += collected;
-                if (collected > 0) {
-                    collectedSources.add(
-                            new SourceCollectedCount(source.ownerUserId(), source.label(), collected));
-                }
-            } catch (SessionExpiredException e) {
-                // AGENTS.md 4장 시나리오 #1: mark EXPIRED, isolate, continue with next source.
-                sourceRepository.updateStatus(source.sourceId(), SourceStatus.EXPIRED);
-                sourceRepository.updateLastCheckedAt(source.sourceId(), clock.instant());
-                sourcesExpired++;
-                log.warn("Kidsnote source {} session expired; marked EXPIRED (isolated)", source.sourceId());
-                // Best-effort messenger alert (fully isolated inside the service).
-                if (webhookAlertService != null) {
-                    webhookAlertService.notifySourceExpired(source.ownerUserId(), source.label());
-                }
-            } catch (BatchInterruptedException e) {
-                throw e;
-            } catch (KidsnoteApiException e) {
-                // Kidsnote API failure (pagination/protocol): isolated like any
-                // other runtime failure, but its message is a static, safe
-                // string, so it can be logged as-is for diagnosis.
-                sourcesFailed++;
-                log.warn("Collection of source {} failed (isolated): KidsnoteApiException - {}",
-                        source.sourceId(), e.getMessage());
-            } catch (RuntimeException e) {
-                // Any other failure of this source must not stop the other users' collection.
-                // M-9: log a static summary only — e.getMessage() may contain sensitive detail.
-                sourcesFailed++;
-                log.warn("Collection of source {} failed (isolated): Unexpected error ({})",
-                        source.sourceId(), e.getClass().getSimpleName());
-            }
+            collectOneSourceIsolated(source, sinceInclusive, acc);
         }
-        return new CollectionReport(
-                new CollectionSummary(sourcesVisited, photosCollected, sourcesExpired, sourcesFailed),
-                List.copyOf(collectedSources));
+        return acc.toReport();
+    }
+
+    /**
+     * Collects ONE source only (user-triggered per-source manual backup).
+     * The source is re-read from the database; when it no longer exists or is
+     * not {@code ACTIVE} anymore, nothing is collected and an empty report is
+     * returned. Session expiry ({@code EXPIRED} transition + expiry alert)
+     * and failure isolation behave exactly like
+     * {@link #collectActiveSourcesDetailed(Instant)}.
+     */
+    public CollectionReport collectSingleSourceDetailed(long sourceId, Instant sinceInclusive) {
+        CollectionAccumulator acc = new CollectionAccumulator();
+        KidsnoteSource source = sourceRepository.findById(sourceId).orElse(null);
+        if (source == null || source.status() != SourceStatus.ACTIVE) {
+            log.info("Single-source collection skipped: source {} is missing or not ACTIVE", sourceId);
+            return acc.toReport();
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            throw new BatchInterruptedException();
+        }
+        ensureStagingDir();
+        collectOneSourceIsolated(source, sinceInclusive, acc);
+        return acc.toReport();
+    }
+
+    private void ensureStagingDir() {
+        try {
+            Files.createDirectories(stagingDir);
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot create staging directory", e);
+        }
+    }
+
+    /** Processes one source with the shared EXPIRED transition + failure isolation rules. */
+    private void collectOneSourceIsolated(KidsnoteSource source, Instant sinceInclusive, CollectionAccumulator acc) {
+        acc.sourcesVisited++;
+        try {
+            int collected = processSource(source, sinceInclusive);
+            acc.photosCollected += collected;
+            if (collected > 0) {
+                acc.collectedSources.add(
+                        new SourceCollectedCount(source.ownerUserId(), source.label(), collected));
+            }
+        } catch (SessionExpiredException e) {
+            // AGENTS.md 4장 시나리오 #1: mark EXPIRED, isolate, continue with next source.
+            sourceRepository.updateStatus(source.sourceId(), SourceStatus.EXPIRED);
+            sourceRepository.updateLastCheckedAt(source.sourceId(), clock.instant());
+            acc.sourcesExpired++;
+            log.warn("Kidsnote source {} session expired; marked EXPIRED (isolated)", source.sourceId());
+            // Best-effort messenger alert (fully isolated inside the service).
+            if (webhookAlertService != null) {
+                webhookAlertService.notifySourceExpired(source.ownerUserId(), source.label());
+            }
+        } catch (BatchInterruptedException e) {
+            throw e;
+        } catch (KidsnoteApiException e) {
+            // Kidsnote API failure (pagination/protocol): isolated like any
+            // other runtime failure, but its message is a static, safe
+            // string, so it can be logged as-is for diagnosis.
+            acc.sourcesFailed++;
+            log.warn("Collection of source {} failed (isolated): KidsnoteApiException - {}",
+                    source.sourceId(), e.getMessage());
+        } catch (RuntimeException e) {
+            // Any other failure of this source must not stop the other users' collection.
+            // M-9: log a static summary only — e.getMessage() may contain sensitive detail.
+            acc.sourcesFailed++;
+            log.warn("Collection of source {} failed (isolated): Unexpected error ({})",
+                    source.sourceId(), e.getClass().getSimpleName());
+        }
+    }
+
+    /** Mutable per-run counters (confined to the calling thread). */
+    private static final class CollectionAccumulator {
+        int sourcesVisited;
+        int photosCollected;
+        int sourcesExpired;
+        int sourcesFailed;
+        final List<SourceCollectedCount> collectedSources = new ArrayList<>();
+
+        CollectionReport toReport() {
+            return new CollectionReport(
+                    new CollectionSummary(sourcesVisited, photosCollected, sourcesExpired, sourcesFailed),
+                    List.copyOf(collectedSources));
+        }
     }
 
     private int processSource(KidsnoteSource source, Instant sinceInclusive) {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 
 import { api } from '../api/client';
 import { koreanMessageForError } from '../api/errors';
@@ -218,6 +218,7 @@ export function SourcesPage() {
                   onConfirm={() => void onDelete(source)}
                 />
               </div>
+              {source.status === 'ACTIVE' && <ManualBackupPanel source={source} />}
             </div>
           ))
         )}
@@ -234,6 +235,111 @@ export function SourcesPage() {
           }}
           onError={(message) => setError(message)}
         />
+      )}
+    </div>
+  );
+}
+
+/**
+ * Per-source manual backup panel (POST /api/sources/{sourceId}/backup), shown
+ * inside every ACTIVE source card. Collapsed behind a "수동 백업" toggle so the
+ * card stays clean on mobile; the outcome is shown inline inside the card
+ * (never only in the top-of-page banner).
+ */
+function ManualBackupPanel({ source }: { source: SourceResponse }) {
+  const [open, setOpen] = useState(false);
+  const [sinceDate, setSinceDate] = useState('');
+  const [running, setRunning] = useState(false);
+  const [feedback, setFeedback] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+  // Unmount guard: no setState may fire after the panel is gone.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const sinceId = `manual-since-${source.sourceId}`;
+  const panelId = `manual-backup-panel-${source.sourceId}`;
+
+  const onRun = async () => {
+    setFeedback(null);
+    setRunning(true);
+    const trimmed = sinceDate.trim();
+    try {
+      // Empty date -> body-less POST (incremental backup of recent posts only);
+      // a set date sends { sinceDate } so the backend backfills from that KST day 00:00.
+      if (trimmed) {
+        await api.post<{ status: string }>(`/api/sources/${source.sourceId}/backup`, { sinceDate: trimmed });
+      } else {
+        await api.post<{ status: string }>(`/api/sources/${source.sourceId}/backup`);
+      }
+      if (!mountedRef.current) return;
+      setFeedback({
+        kind: 'info',
+        text: '백업이 시작되었습니다. 완료되면 대시보드와 알림 웹훅으로 확인하실 수 있습니다.',
+      });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setFeedback({ kind: 'error', text: koreanMessageForError(err) });
+    } finally {
+      if (mountedRef.current) setRunning(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
+      <button
+        type="button"
+        className={`${buttonSecondary} w-full`}
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        수동 백업
+      </button>
+      {open && (
+        <div id={panelId} className="flex flex-col gap-2">
+          <div className="flex items-end gap-2">
+            <div className="flex-1">
+              <Field
+                label="수집 시작일 (선택 · KST 기준)"
+                htmlFor={sinceId}
+                hint="비워두면 최근 게시물만 증분 백업합니다."
+              >
+                <input
+                  id={sinceId}
+                  className={inputClass}
+                  type="date"
+                  value={sinceDate}
+                  onChange={(e) => setSinceDate(e.target.value)}
+                />
+              </Field>
+            </div>
+            {sinceDate && (
+              <button type="button" className={buttonSecondary} onClick={() => setSinceDate('')}>
+                초기화
+              </button>
+            )}
+          </div>
+          <button type="button" className={buttonPrimary} disabled={running} onClick={() => void onRun()}>
+            {running ? '실행 요청 중…' : '지금 백업 실행'}
+          </button>
+          {feedback && (
+            <div
+              role={feedback.kind === 'error' ? 'alert' : 'status'}
+              aria-live="polite"
+              className={`rounded-lg border px-3 py-2 text-sm ${
+                feedback.kind === 'error'
+                  ? 'border-red-300 bg-red-50 text-red-800'
+                  : 'border-blue-300 bg-blue-50 text-blue-800'
+              }`}
+            >
+              {feedback.text}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

@@ -1,6 +1,11 @@
 package com.kidsnote.backup.web;
 
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.format.DateTimeParseException;
 import java.util.List;
+import java.util.Map;
 
 import jakarta.validation.Valid;
 
@@ -18,6 +23,7 @@ import org.springframework.web.bind.annotation.RestController;
 import com.kidsnote.backup.domain.KidsnoteSource;
 import com.kidsnote.backup.security.SecurityUtils;
 import com.kidsnote.backup.service.SourceManagementService;
+import com.kidsnote.backup.web.dto.BatchRunRequest;
 import com.kidsnote.backup.web.dto.SourceCredentialsRequest;
 import com.kidsnote.backup.web.dto.SourceResponse;
 import com.kidsnote.backup.web.dto.SourceStatusRequest;
@@ -31,6 +37,8 @@ import com.kidsnote.backup.web.dto.SourceStatusRequest;
 @RestController
 @RequestMapping("/api/sources")
 public class SourceController {
+
+    private static final ZoneId KST = ZoneId.of("Asia/Seoul");
 
     private final SourceManagementService sourceService;
 
@@ -72,5 +80,30 @@ public class SourceController {
     public ResponseEntity<Void> delete(@PathVariable long sourceId) {
         sourceService.deleteSource(SecurityUtils.currentUser().getUserId(), sourceId);
         return ResponseEntity.noContent().build();
+    }
+
+    /**
+     * User self-service manual backup of ONE owned {@code ACTIVE} source.
+     * ASYNCHRONOUS: answers {@code 202 Accepted} once the run was handed to
+     * the shared single batch thread. The body is optional; a non-blank
+     * {@code sinceDate} ({@code YYYY-MM-DD}) is interpreted as the start of
+     * that day in {@code Asia/Seoul} (KST), exactly like the admin batch run.
+     */
+    @PostMapping("/{sourceId}/backup")
+    public ResponseEntity<Map<String, String>> backup(@PathVariable long sourceId,
+            @RequestBody(required = false) BatchRunRequest request) {
+        Instant sinceInclusive = null;
+        if (request != null && request.sinceDate() != null && !request.sinceDate().isBlank()) {
+            LocalDate sinceDate;
+            try {
+                sinceDate = LocalDate.parse(request.sinceDate().trim());
+            } catch (DateTimeParseException e) {
+                // Static message (AGENTS.md 1.1): the rejected value is never echoed.
+                throw ApiException.badRequest("INVALID_SINCE_DATE", "수집 시작일은 YYYY-MM-DD 형식이어야 합니다");
+            }
+            sinceInclusive = sinceDate.atStartOfDay(KST).toInstant();
+        }
+        sourceService.triggerManualBackup(SecurityUtils.currentUser().getUserId(), sourceId, sinceInclusive);
+        return ResponseEntity.accepted().body(Map.of("status", "ACCEPTED"));
     }
 }

@@ -106,3 +106,6 @@ app:
     # Set outbox-monitor-enabled to false to disable the poll entirely.
     outbox-monitor-enabled: true
     outbox-monitor-delay-ms: 60000
+    # Per-source cooldown (seconds) for user-triggered manual backups
+    # (POST /api/sources/{id}/backup). 0 disables the cooldown.
+    manual-source-backup-cooldown-seconds: ${APP_MANUAL_SOURCE_BACKUP_COOLDOWN_SECONDS:300}

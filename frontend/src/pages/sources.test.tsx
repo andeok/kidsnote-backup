@@ -211,4 +211,100 @@ describe('SourcesPage', () => {
       expect(call).toBeDefined();
     });
   });
+
+  it('runs a manual backup without a date (body-less POST) and shows the inline success notice', async () => {
+    setXsrfCookie('tok');
+    const fetchMock = stubFetch((url, init) => {
+      if (url === '/api/sources' && (init.method === 'GET' || init.method === undefined)) return jsonReply([ACTIVE_SOURCE]);
+      if (url === '/api/sources/2/backup' && init.method === 'POST') return jsonReply({ status: 'ACCEPTED' }, 202);
+      return jsonReply({});
+    });
+    renderWithProviders(<SourcesPage />);
+    fireEvent.click(await screen.findByRole('button', { name: '수동 백업' }));
+    fireEvent.click(screen.getByRole('button', { name: '지금 백업 실행' }));
+
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(
+        ([url, init]) => url === '/api/sources/2/backup' && (init as RequestInit).method === 'POST',
+      );
+      expect(call).toBeDefined();
+      // no date selected -> no request body at all (incremental backup)
+      expect((call![1] as RequestInit).body).toBeUndefined();
+      expect(((call![1] as RequestInit).headers as Record<string, string>)['X-XSRF-TOKEN']).toBe('tok');
+    });
+    expect(
+      await screen.findByText('백업이 시작되었습니다. 완료되면 대시보드와 알림 웹훅으로 확인하실 수 있습니다.'),
+    ).toBeInTheDocument();
+  });
+
+  it('runs a manual backup with sinceDate 2026-04-01 (POST body { sinceDate }) and supports 초기화', async () => {
+    setXsrfCookie('tok');
+    const fetchMock = stubFetch((url, init) => {
+      if (url === '/api/sources' && (init.method === 'GET' || init.method === undefined)) return jsonReply([ACTIVE_SOURCE]);
+      if (url === '/api/sources/2/backup' && init.method === 'POST') return jsonReply({ status: 'ACCEPTED' }, 202);
+      return jsonReply({});
+    });
+    renderWithProviders(<SourcesPage />);
+    fireEvent.click(await screen.findByRole('button', { name: '수동 백업' }));
+
+    const sinceInput = screen.getByLabelText('수집 시작일 (선택 · KST 기준)') as HTMLInputElement;
+    fireEvent.change(sinceInput, { target: { value: '2026-04-01' } });
+    // 초기화 button appears once a date is set and clears the input again
+    fireEvent.click(screen.getByRole('button', { name: '초기화' }));
+    expect(sinceInput.value).toBe('');
+    fireEvent.change(sinceInput, { target: { value: '2026-04-01' } });
+
+    fireEvent.click(screen.getByRole('button', { name: '지금 백업 실행' }));
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(
+        ([url, init]) => url === '/api/sources/2/backup' && (init as RequestInit).method === 'POST',
+      );
+      expect(call).toBeDefined();
+      expect(JSON.parse((call![1] as RequestInit).body as string)).toEqual({ sinceDate: '2026-04-01' });
+    });
+    expect(
+      await screen.findByText('백업이 시작되었습니다. 완료되면 대시보드와 알림 웹훅으로 확인하실 수 있습니다.'),
+    ).toBeInTheDocument();
+  });
+
+  it('shows the Korean BACKUP_COOLDOWN (429) error inline in the source card', async () => {
+    setXsrfCookie('tok');
+    stubFetch((url, init) => {
+      if (url === '/api/sources' && (init.method === 'GET' || init.method === undefined)) return jsonReply([ACTIVE_SOURCE]);
+      if (url === '/api/sources/2/backup' && init.method === 'POST') return errorReply('BACKUP_COOLDOWN', 429);
+      return jsonReply({});
+    });
+    renderWithProviders(<SourcesPage />);
+    fireEvent.click(await screen.findByRole('button', { name: '수동 백업' }));
+    fireEvent.click(screen.getByRole('button', { name: '지금 백업 실행' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('최근에 수동 백업을 실행했습니다. 잠시 후 다시 시도해 주세요.');
+  });
+
+  it('shows the Korean NO_ENABLED_TARGETS (400) error inline in the source card', async () => {
+    setXsrfCookie('tok');
+    stubFetch((url, init) => {
+      if (url === '/api/sources' && (init.method === 'GET' || init.method === undefined)) return jsonReply([ACTIVE_SOURCE]);
+      if (url === '/api/sources/2/backup' && init.method === 'POST') return errorReply('NO_ENABLED_TARGETS', 400);
+      return jsonReply({});
+    });
+    renderWithProviders(<SourcesPage />);
+    fireEvent.click(await screen.findByRole('button', { name: '수동 백업' }));
+    fireEvent.click(screen.getByRole('button', { name: '지금 백업 실행' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('연결된 백업 채널이 없습니다. 먼저 백업 채널과 구독을 연결해 주세요.');
+  });
+
+  it('does not render the manual backup panel for an EXPIRED source', async () => {
+    stubFetch((url) => {
+      if (url === '/api/sources') return jsonReply([EXPIRED_SOURCE]);
+      return jsonReply({});
+    });
+    renderWithProviders(<SourcesPage />);
+    await screen.findByText('세션 만료');
+    expect(screen.queryByRole('button', { name: '수동 백업' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '지금 백업 실행' })).not.toBeInTheDocument();
+  });
 });

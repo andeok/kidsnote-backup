@@ -6,6 +6,7 @@ import java.nio.file.Paths;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -22,6 +23,7 @@ import com.kidsnote.backup.domain.KidsnoteSource;
 import com.kidsnote.backup.domain.SourceStatus;
 import com.kidsnote.backup.repository.CollectedPhotoRepository;
 import com.kidsnote.backup.repository.DeliveryJobRepository;
+import com.kidsnote.backup.repository.DeliveryTargetRepository;
 import com.kidsnote.backup.repository.KidsnoteSourceRepository;
 import com.kidsnote.backup.repository.SubscriptionRepository;
 import com.kidsnote.backup.util.CryptoContexts;
@@ -56,6 +58,13 @@ public class SourceManagementService {
     private final TransactionTemplate transactionTemplate;
     private final BackupProperties backupProperties;
     private final Clock clock;
+    private final DeliveryTargetRepository targetRepository;
+    private final BackupBatchService batchService;
+
+    /** Last time a user-triggered manual backup actually STARTED, per source. */
+    private final ConcurrentHashMap<Long, Instant> lastManualTriggerBySource = new ConcurrentHashMap<>();
+    /** Guards the cooldown check + batch trigger + timestamp record as one atomic step. */
+    private final Object manualTriggerLock = new Object();
 
     public SourceManagementService(
             KidsnoteSourceRepository sourceRepository,
@@ -66,7 +75,9 @@ public class SourceManagementService {
             CryptoService cryptoService,
             TransactionTemplate transactionTemplate,
             BackupProperties backupProperties,
-            Clock clock) {
+            Clock clock,
+            DeliveryTargetRepository targetRepository,
+            BackupBatchService batchService) {
         this.sourceRepository = sourceRepository;
         this.subscriptionRepository = subscriptionRepository;
         this.photoRepository = photoRepository;
@@ -76,6 +87,44 @@ public class SourceManagementService {
         this.transactionTemplate = transactionTemplate;
         this.backupProperties = backupProperties;
         this.clock = clock;
+        this.targetRepository = targetRepository;
+        this.batchService = batchService;
+    }
+
+    /**
+     * User self-service manual backup of ONE owned source.
+     *
+     * <p>Checks, in order: ownership (404 {@code SOURCE_NOT_FOUND} / 403
+     * {@code SOURCE_NOT_OWNED}), {@code ACTIVE} status (409
+     * {@code SOURCE_NOT_ACTIVE}), at least one enabled subscribed target (400
+     * {@code NO_ENABLED_TARGETS}) and the per-source cooldown (429
+     * {@code BACKUP_COOLDOWN}). The run shares the global batch lock; when a
+     * batch is already running the request answers 409
+     * {@code BATCH_ALREADY_RUNNING} WITHOUT consuming the cooldown — the
+     * timestamp is recorded only once the run was actually started.</p>
+     */
+    public void triggerManualBackup(long ownerUserId, long sourceId, Instant sinceInclusive) {
+        KidsnoteSource source = requireOwnedSource(sourceId, ownerUserId);
+        if (source.status() != SourceStatus.ACTIVE) {
+            throw ApiException.conflict("SOURCE_NOT_ACTIVE", "활성 상태인 연동만 수동 백업을 실행할 수 있습니다");
+        }
+        if (targetRepository.findEnabledBySourceId(sourceId).isEmpty()) {
+            throw ApiException.badRequest("NO_ENABLED_TARGETS",
+                    "연결된 백업 채널이 없습니다. 먼저 백업 채널과 구독을 연결해 주세요");
+        }
+        long cooldownSeconds = backupProperties.getManualSourceBackupCooldownSeconds();
+        synchronized (manualTriggerLock) {
+            Instant now = clock.instant();
+            Instant last = lastManualTriggerBySource.get(sourceId);
+            if (cooldownSeconds > 0 && last != null && now.isBefore(last.plusSeconds(cooldownSeconds))) {
+                throw ApiException.tooManyRequests("BACKUP_COOLDOWN",
+                        "최근에 수동 백업을 실행했습니다. 잠시 후 다시 시도해 주세요");
+            }
+            if (!batchService.triggerManualSourceRunAsync(sourceId, sinceInclusive)) {
+                throw ApiException.conflict("BATCH_ALREADY_RUNNING", "A batch run is already in progress");
+            }
+            lastManualTriggerBySource.put(sourceId, now);
+        }
     }
 
     public List<KidsnoteSource> listSources(long ownerUserId) {

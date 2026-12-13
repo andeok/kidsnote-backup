@@ -115,6 +115,13 @@ public class BackupProperties {
      */
     private long outboxMonitorDelayMs = 60_000L;
 
+    /**
+     * Per-source cooldown (seconds) between two user-triggered manual backups
+     * of the same source ({@code app.backup.manual-source-backup-cooldown-seconds},
+     * default 300 = 5 minutes). {@code 0} or less disables the cooldown.
+     */
+    private long manualSourceBackupCooldownSeconds = 300L;
+
     public Path getStagingDir() {
         return stagingDir;
     }
@@ -273,6 +280,14 @@ public class BackupProperties {
 
     public void setOutboxMonitorDelayMs(long outboxMonitorDelayMs) {
         this.outboxMonitorDelayMs = outboxMonitorDelayMs;
+    }
+
+    public long getManualSourceBackupCooldownSeconds() {
+        return manualSourceBackupCooldownSeconds;
+    }
+
+    public void setManualSourceBackupCooldownSeconds(long manualSourceBackupCooldownSeconds) {
+        this.manualSourceBackupCooldownSeconds = manualSourceBackupCooldownSeconds;
     }
 
     @Override

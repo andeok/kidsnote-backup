@@ -2,6 +2,7 @@ package com.kidsnote.backup.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -15,6 +16,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -46,6 +48,8 @@ class BackupBatchServiceTest extends ServiceTestSupport {
         volatile List<KidsnoteReportImage> images = List.of();
         volatile CountDownLatch downloadStarted;
         volatile CountDownLatch releaseDownload;
+        /** Records every sinceInclusive passed to the 3-arg fetch (per-source runs). */
+        final List<Instant> sinceValues = new CopyOnWriteArrayList<>();
 
         @Override
         public KidsnoteSession login(String username, String password) {
@@ -54,6 +58,12 @@ class BackupBatchServiceTest extends ServiceTestSupport {
 
         @Override
         public List<KidsnoteReportImage> fetchReportImages(String sessionId, String childId) {
+            return images;
+        }
+
+        @Override
+        public List<KidsnoteReportImage> fetchReportImages(String sessionId, String childId, Instant sinceInclusive) {
+            sinceValues.add(sinceInclusive);
             return images;
         }
 
@@ -78,6 +88,14 @@ class BackupBatchServiceTest extends ServiceTestSupport {
 
     private BackupBatchService newBatchService(
             KidsnoteApiClient fake, RecordingSleeper sleeper, WebhookAlertService webhookAlertService) {
+        return newBatchService(fake, sleeper, webhookAlertService, Executors.newSingleThreadExecutor());
+    }
+
+    private BackupBatchService newBatchService(
+            KidsnoteApiClient fake,
+            RecordingSleeper sleeper,
+            WebhookAlertService webhookAlertService,
+            ExecutorService executor) {
         KidsnoteCollectionService collection = new KidsnoteCollectionService(
                 sourceRepository, targetRepository, photoRepository, jobRepository,
                 fake, cryptoService, new ExifNormalizer(properties), properties, sleeper, transactionManager(), clock);
@@ -86,8 +104,47 @@ class BackupBatchServiceTest extends ServiceTestSupport {
         PhotoDeliveryService delivery = new PhotoDeliveryService(
                 jobRepository, photoRepository, targetRepository, registry, cryptoService, properties, clock);
         StagingCleanupService cleanup = new StagingCleanupService(photoRepository, jobRepository, properties, clock);
-        return new BackupBatchService(collection, delivery, cleanup, clock,
-                Executors.newSingleThreadExecutor(), webhookAlertService);
+        return new BackupBatchService(collection, delivery, cleanup, clock, executor, webhookAlertService);
+    }
+
+    /**
+     * Executor that runs every submitted task immediately on the calling
+     * thread, so {@code triggerManualSourceRunAsync(...)} is deterministic in
+     * tests (the work is done when the call returns).
+     */
+    static final class SameThreadExecutor extends java.util.concurrent.AbstractExecutorService {
+        private boolean shutdown;
+
+        @Override
+        public void shutdown() {
+            shutdown = true;
+        }
+
+        @Override
+        public List<Runnable> shutdownNow() {
+            shutdown = true;
+            return List.of();
+        }
+
+        @Override
+        public boolean isShutdown() {
+            return shutdown;
+        }
+
+        @Override
+        public boolean isTerminated() {
+            return shutdown;
+        }
+
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit unit) {
+            return true;
+        }
+
+        @Override
+        public void execute(Runnable command) {
+            command.run();
+        }
     }
 
     /** Records {@code notifyBackupCompleted} calls without any network. */
@@ -342,5 +399,149 @@ class BackupBatchServiceTest extends ServiceTestSupport {
         assertTrue(summary.executed(), "alert failure must not break the batch");
         assertEquals(1, summary.collection().photosCollected());
         assertEquals(1, summary.delivery().succeeded());
+    }
+
+    // ---------- per-source manual backup (POST /api/sources/{id}/backup) ----------
+
+    /**
+     * The core user self-service flow: {@code triggerManualSourceRunAsync}
+     * collects ONLY the given source, then runs delivery + cleanup over the
+     * due jobs and finally sends exactly one {@code notifyBackupCompleted}
+     * alert to the owner of that source.
+     */
+    @Test
+    void manualSourceRunCollectsOnlyThatSourceThenDeliversCleansUpAndAlertsOwner() {
+        User userA = insertUser("ua");
+        User userB = insertUser("ub");
+        KidsnoteSource sourceA = insertSource(userA.userId(), "childA", "sessA");
+        KidsnoteSource sourceB = insertSource(userB.userId(), "childB", "sessB");
+        DeliveryTarget targetA = insertTarget(userA.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"outA\"}");
+        DeliveryTarget targetB = insertTarget(userB.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"outB\"}");
+        subscriptionRepository.upsert(sourceA.sourceId(), targetA.targetId(), true);
+        subscriptionRepository.upsert(sourceB.sourceId(), targetB.targetId(), true);
+
+        var fake = new KidsnoteCollectionServiceTest.FakeKidsnoteApiClient();
+        fake.imagesByChild.put("childA", List.of(image("rA", "a1", "A1.jpg"), image("rA", "a2", "A2.jpg")));
+        fake.imagesByChild.put("childB", List.of(image("rB", "b1", "B1.jpg"), image("rB", "b2", "B2.jpg"),
+                image("rB", "b3", "B3.jpg")));
+
+        RecordingWebhookAlertService webhook = new RecordingWebhookAlertService();
+        BackupBatchService batch = newBatchService(fake, new RecordingSleeper(), webhook, new SameThreadExecutor());
+
+        assertTrue(batch.triggerManualSourceRunAsync(sourceA.sourceId(), null), "run must be accepted");
+
+        BatchRunSummary summary = batch.status().lastSummary();
+        assertNotNull(summary, "the async run must update lastSummary");
+        assertTrue(summary.executed());
+        assertEquals(1, summary.collection().sourcesVisited(), "only the triggered source is collected");
+        assertEquals(2, summary.collection().photosCollected());
+        assertEquals(2, summary.delivery().processed(), "delivery runs after collection");
+        assertEquals(2, summary.delivery().succeeded());
+        assertEquals(2, summary.cleanup().stagingFilesDeleted(), "cleanup runs after delivery");
+
+        // The OTHER source was not collected at all.
+        assertTrue(photoRepository.findBySourceIdAndImageId(sourceB.sourceId(), "b1").isEmpty(),
+                "source B must stay untouched");
+
+        var photo = photoRepository.findBySourceIdAndImageId(sourceA.sourceId(), "a1").orElseThrow();
+        assertNull(photo.stagingPath(), "staging_path cleared after cleanup");
+        assertFalse(Files.exists(stagingDir.resolve("src-" + sourceA.sourceId()).resolve("a1-A1.jpg")),
+                "staging file deleted");
+        assertTrue(Files.isRegularFile(outboxDir.resolve("outA").resolve("a1-A1.jpg")),
+                "delivered into the outbox under the staging file name");
+        assertEquals(DeliveryJobStatus.SUCCESS, jobRepository.findByPhotoId(photo.photoId()).get(0).status());
+
+        // Exactly one backup-completed alert, for the triggered source's owner only.
+        assertEquals(1, webhook.backupCalls.size());
+        var call = webhook.backupCalls.get(0);
+        assertEquals(userA.userId(), call.ownerUserId());
+        assertEquals(2, call.photosCollected());
+        assertEquals(sourceA.label(), call.sourceSummary());
+    }
+
+    /** The {@code sinceInclusive} bound (KST day 00:00) is passed down to collection. */
+    @Test
+    void manualSourceRunPassesSinceInclusiveDownToCollection() {
+        User user = insertUser("u1");
+        KidsnoteSource source = insertSource(user.userId(), "childB", "sessB");
+        DeliveryTarget sftp = insertTarget(user.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"out\"}");
+        subscriptionRepository.upsert(source.sourceId(), sftp.targetId(), true);
+
+        FakeKidsnoteApiClient fake = new FakeKidsnoteApiClient();
+        fake.images = List.of(image("r1", "img1", "A.jpg"));
+        BackupBatchService batch = newBatchService(fake, new RecordingSleeper(), null, new SameThreadExecutor());
+
+        Instant since = Instant.parse("2026-03-31T15:00:00Z"); // == 2026-04-01 00:00:00 KST
+        assertTrue(batch.triggerManualSourceRunAsync(source.sourceId(), since));
+        assertEquals(List.of(since), fake.sinceValues, "sinceInclusive must reach the kidsnote fetch");
+        assertEquals(1, batch.status().lastSummary().collection().photosCollected());
+
+        assertTrue(batch.triggerManualSourceRunAsync(source.sourceId(), null));
+        assertEquals(java.util.Arrays.asList(since, null), fake.sinceValues, "null means incremental collection");
+    }
+
+    /** A missing or non-ACTIVE source collects nothing and sends no alert. */
+    @Test
+    void manualSourceRunOnMissingOrNonActiveSourceCollectsNothingAndSendsNoAlert() {
+        User user = insertUser("u1");
+        KidsnoteSource paused = insertSource(user.userId(), "childB", "sessB");
+        sourceRepository.updateStatus(paused.sourceId(), SourceStatus.PAUSED);
+        DeliveryTarget sftp = insertTarget(user.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"out\"}");
+        subscriptionRepository.upsert(paused.sourceId(), sftp.targetId(), true);
+
+        var fake = new KidsnoteCollectionServiceTest.FakeKidsnoteApiClient();
+        fake.imagesByChild.put("childB", List.of(image("r1", "img1", "A.jpg")));
+
+        RecordingWebhookAlertService webhook = new RecordingWebhookAlertService();
+        BackupBatchService batch = newBatchService(fake, new RecordingSleeper(), webhook, new SameThreadExecutor());
+
+        assertTrue(batch.triggerManualSourceRunAsync(paused.sourceId(), null));
+        BatchRunSummary summary = batch.status().lastSummary();
+        assertTrue(summary.executed(), "the run itself still executes (delivery/cleanup)");
+        assertEquals(0, summary.collection().sourcesVisited(), "PAUSED source is skipped");
+        assertTrue(webhook.backupCalls.isEmpty(), "nothing collected -> no alert");
+
+        assertTrue(batch.triggerManualSourceRunAsync(999_999L, null));
+        assertEquals(0, batch.status().lastSummary().collection().sourcesVisited(), "missing source is skipped");
+        assertTrue(webhook.backupCalls.isEmpty());
+    }
+
+    /** The per-source trigger shares the SAME running lock as every other batch trigger. */
+    @Test
+    void manualSourceRunIsRejectedWhileAnotherBatchIsRunning() throws Exception {
+        User user = insertUser("u1");
+        KidsnoteSource source = insertSource(user.userId(), "childB", "sessB");
+        DeliveryTarget sftp = insertTarget(user.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"out\"}");
+        subscriptionRepository.upsert(source.sourceId(), sftp.targetId(), true);
+
+        FakeKidsnoteApiClient fake = new FakeKidsnoteApiClient();
+        fake.images = List.of(image("r1", "img1", "A.jpg"));
+        fake.downloadStarted = new CountDownLatch(1);
+        fake.releaseDownload = new CountDownLatch(1);
+
+        BackupBatchService batch = newBatchService(fake, new RecordingSleeper());
+
+        AtomicReference<BatchRunSummary> first = new AtomicReference<>();
+        Thread worker = new Thread(() -> first.set(batch.runBatch()));
+        worker.start();
+        assertTrue(fake.downloadStarted.await(10, TimeUnit.SECONDS), "first batch must reach the download step");
+
+        assertFalse(batch.triggerManualSourceRunAsync(source.sourceId(), null),
+                "per-source trigger must be rejected while a batch runs (-> 409 upstream)");
+        assertFalse(batch.triggerManualRunAsync(null),
+                "admin trigger must be rejected as well: one shared lock");
+
+        fake.releaseDownload.countDown();
+        worker.join(10_000);
+        assertTrue(first.get().executed());
+        // After the first batch finished, the lock is free again.
+        assertTrue(batch.triggerManualSourceRunAsync(source.sourceId(), null));
+        // Wait for the background run to finish so it cannot race the @TempDir cleanup.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (batch.status().running() && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        assertFalse(batch.status().running(), "the accepted per-source run must finish");
+        assertTrue(batch.status().lastSummary().executed());
     }
 }
