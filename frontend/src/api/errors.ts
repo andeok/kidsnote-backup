@@ -42,6 +42,10 @@ const CODE_MESSAGES: Record<string, string> = {
   INVALID_WEBHOOK_URL: '웹훅 URL이 올바르지 않거나 허용되지 않습니다. https 주소인지 확인해 주세요.',
   ALERT_WEBHOOK_NOT_CONFIGURED: '알림 웹훅이 설정되어 있지 않습니다. 먼저 웹훅 URL을 저장해 주세요.',
   ALERT_WEBHOOK_FAILED: '알림 발송에 실패했습니다. 웹훅 URL과 메신저 설정을 확인해 주세요.',
+  INVALID_CURRENT_PASSWORD: '현재 비밀번호가 일치하지 않습니다.',
+  SAME_PASSWORD: '새 비밀번호는 현재 비밀번호와 달라야 합니다.',
+  INVALID_PASSWORD: '새 비밀번호는 8자 이상 100자 이하로 입력해 주세요.',
+  USER_NOT_FOUND: '계정을 찾을 수 없습니다. 다시 로그인해 주세요.',
 };
 
 const FALLBACK = '일시적인 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.';

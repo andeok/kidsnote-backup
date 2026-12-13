@@ -64,4 +64,18 @@ class UserRepositoryTest extends RepositoryTestSupport {
 
         assertEquals(0, userRepository.updateAlertWebhookUrl(999_999L, "x"), "unknown id affects 0 rows");
     }
+
+    @Test
+    void updatePasswordHash() {
+        User alice = insertUser("alice");
+        User bob = insertUser("bob");
+        String bobHashBefore = userRepository.findById(bob.userId()).orElseThrow().passwordHash();
+
+        assertEquals(1, userRepository.updatePasswordHash(alice.userId(), "new-hash-a"));
+        assertEquals("new-hash-a", userRepository.findById(alice.userId()).orElseThrow().passwordHash());
+        // other users are untouched
+        assertEquals(bobHashBefore, userRepository.findById(bob.userId()).orElseThrow().passwordHash());
+
+        assertEquals(0, userRepository.updatePasswordHash(999_999L, "x"), "unknown id affects 0 rows");
+    }
 }

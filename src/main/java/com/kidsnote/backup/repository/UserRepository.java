@@ -94,6 +94,17 @@ public class UserRepository {
                 "UPDATE users SET alert_webhook_url = ? WHERE user_id = ?", alertWebhookUrl, userId);
     }
 
+    /**
+     * Replaces the stored BCrypt hash. Only a hash may ever be passed here —
+     * never a raw password (AGENTS.md 1.1).
+     *
+     * @return number of affected rows (1 on success, 0 when the user does not exist)
+     */
+    public int updatePasswordHash(long userId, String passwordHash) {
+        return jdbcTemplate.update(
+                "UPDATE users SET password_hash = ? WHERE user_id = ?", passwordHash, userId);
+    }
+
     private <T> Optional<T> queryOne(String sql, RowMapper<T> rowMapper, Object... args) {
         List<T> result = jdbcTemplate.query(sql, rowMapper, args);
         return result.stream().findFirst();

@@ -5,6 +5,7 @@ import { api } from '../api/client';
 import { koreanMessageForError } from '../api/errors';
 import type { DashboardResponse, TargetResponse } from '../api/types';
 import { AlertWebhookCard } from '../components/AlertWebhookCard';
+import { PasswordChangeCard } from '../components/PasswordChangeCard';
 import { formatKst } from '../components/format';
 import { ErrorBanner, Skeleton, Spinner, StatusBadge } from '../components/ui';
 
@@ -179,6 +180,8 @@ export function DashboardPage() {
       </section>
 
       <AlertWebhookCard />
+
+      <PasswordChangeCard />
     </div>
   );
 }

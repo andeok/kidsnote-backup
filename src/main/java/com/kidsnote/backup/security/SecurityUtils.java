@@ -23,4 +23,9 @@ public final class SecurityUtils {
         }
         return user;
     }
+
+    /** @return the authenticated service account's {@code user_id} (401 when unauthenticated) */
+    public static long requireCurrentUserId() {
+        return currentUser().getUserId();
+    }
 }

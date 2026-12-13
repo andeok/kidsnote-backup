@@ -31,6 +31,10 @@ public class AuthService {
 
     private static final String INVITE_UNAVAILABLE = "The invite code is invalid, already used or expired";
 
+    /** Service-account password policy; MUST match {@code SignupRequest.password} ({@code @Size(min = 8, max = 100)}). */
+    public static final int PASSWORD_MIN_LENGTH = 8;
+    public static final int PASSWORD_MAX_LENGTH = 100;
+
     private final UserRepository userRepository;
     private final InviteCodeRepository inviteCodeRepository;
     private final PasswordEncoder passwordEncoder;
@@ -84,5 +88,35 @@ public class AuthService {
             }
             return saved;
         });
+    }
+
+    /**
+     * Changes the service account's own password ({@code users} table only —
+     * never a Kidsnote credential). All error messages are static; raw
+     * passwords are never logged, echoed or embedded in exceptions.
+     *
+     * @throws ApiException 400 {@code INVALID_PASSWORD} when the new password violates the signup policy
+     * @throws ApiException 404 {@code USER_NOT_FOUND} when the account no longer exists
+     * @throws ApiException 400 {@code INVALID_CURRENT_PASSWORD} when the current password does not match
+     * @throws ApiException 400 {@code SAME_PASSWORD} when the new password equals the current one
+     */
+    public void changePassword(long userId, String currentPassword, String newPassword) {
+        if (newPassword == null || newPassword.isBlank()
+                || newPassword.length() < PASSWORD_MIN_LENGTH || newPassword.length() > PASSWORD_MAX_LENGTH) {
+            throw ApiException.badRequest("INVALID_PASSWORD",
+                    "The new password must be between 8 and 100 characters");
+        }
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> ApiException.notFound("USER_NOT_FOUND", "The user was not found"));
+        if (currentPassword == null || !passwordEncoder.matches(currentPassword, user.passwordHash())) {
+            throw ApiException.badRequest("INVALID_CURRENT_PASSWORD", "현재 비밀번호가 일치하지 않습니다");
+        }
+        if (currentPassword.equals(newPassword)) {
+            throw ApiException.badRequest("SAME_PASSWORD", "새 비밀번호는 현재 비밀번호와 달라야 합니다");
+        }
+        String newHash = passwordEncoder.encode(newPassword);
+        if (userRepository.updatePasswordHash(userId, newHash) != 1) {
+            throw ApiException.notFound("USER_NOT_FOUND", "The user was not found");
+        }
     }
 }
