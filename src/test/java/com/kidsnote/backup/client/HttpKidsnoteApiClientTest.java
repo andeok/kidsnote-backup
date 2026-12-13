@@ -396,6 +396,102 @@ class HttpKidsnoteApiClientTest {
         assertEquals(0, loginHits.get(), "no request may be sent for blank credentials");
     }
 
+    // ---------- loginWithChildren (multi-child linking) ----------
+
+    @Test
+    void loginWithChildrenReturnsAllChildrenFromMeInfoWithNamesCentersAndClasses() {
+        stubMeInfoBody = """
+                {"children":[
+                  {"id":"child-a","name":"첫째","enrollment":{"center_name":"햇살어린이집","class_name":"햇님반"}},
+                  {"id":2002,"name":"둘째","enrollment":[{"center_name":"달빛어린이집","belong_to_class_name":"달반"}]},
+                  {"child_id":"child-c","name":"셋째","center_name":"루트원","class_name":"루트반"}
+                ]}""";
+
+        KidsnoteLoginChildren result = client.loginWithChildren("u", "p-SECRET");
+
+        assertEquals("sess-SECRET-A", result.sessionId());
+        assertEquals(3, result.children().size());
+        KidsnoteChildInfo a = result.children().get(0);
+        assertEquals("child-a", a.childId());
+        assertEquals("첫째", a.name());
+        assertEquals("햇살어린이집", a.centerName(), "enrollment object center_name");
+        assertEquals("햇님반", a.className(), "enrollment object class_name");
+        KidsnoteChildInfo b = result.children().get(1);
+        assertEquals("2002", b.childId(), "numeric id read via asText()");
+        assertEquals("둘째", b.name());
+        assertEquals("달빛어린이집", b.centerName(), "enrollment array first element center_name");
+        assertEquals("달반", b.className(), "belong_to_class_name fallback");
+        KidsnoteChildInfo c = result.children().get(2);
+        assertEquals("child-c", c.childId(), "child_id fallback");
+        assertEquals("루트원", c.centerName(), "root center_name fallback");
+        assertEquals("루트반", c.className(), "root class_name fallback");
+        assertEquals(0, childrenHits.get(), "children/ fallback must not run when me/info has children");
+        // masking (AGENTS.md 1.1)
+        assertFalse(result.toString().contains("sess-SECRET-A"), "sessionId must be masked");
+        assertFalse(result.toString().contains("child-a"), "childId must be masked inside the list");
+        assertFalse(a.toString().contains("child-a"), "childId must be masked");
+        assertTrue(a.toString().contains("childId=***"));
+        assertTrue(result.toString().contains("sessionId=***"));
+    }
+
+    @Test
+    void loginWithChildrenFallsBackToChildrenRootArrayAndResultsAndDedupesAndSkipsInvalidIds() {
+        // me/info without children -> /api/v1/children/ root array
+        stubMeInfoBody = "{}";
+        stubChildrenBody = """
+                [{"id":"kid-1","name":"일남"},
+                 {"id":"kid-1","name":"중복"},
+                 {"id":"../evil","name":"bad"},
+                 {"child_id":"kid-2","name":"이녀","enrollment":[{"child_id":"kid-2","center_name":"원2","class_name":"반2"}]},
+                 {"name":"no-id"}]""";
+
+        KidsnoteLoginChildren result = client.loginWithChildren("u", "p");
+
+        assertEquals(2, result.children().size(), "dedupe + invalid-id skip + no-id skip");
+        assertEquals("kid-1", result.children().get(0).childId());
+        assertEquals("일남", result.children().get(0).name(), "first occurrence wins");
+        assertEquals("kid-2", result.children().get(1).childId());
+        assertEquals("원2", result.children().get(1).centerName());
+        assertEquals("반2", result.children().get(1).className());
+        assertEquals(1, childrenHits.get());
+        for (KidsnoteChildInfo child : result.children()) {
+            assertFalse(child.toString().contains(child.childId()));
+        }
+
+        // results-array form
+        stubChildrenBody = "{\"results\":[{\"id\":\"r-1\"},{\"id\":\"r-2\",\"name\":\"둘\"}]}";
+        KidsnoteLoginChildren result2 = client.loginWithChildren("u", "p");
+        assertEquals(List.of("r-1", "r-2"),
+                result2.children().stream().map(KidsnoteChildInfo::childId).toList());
+        assertEquals("", result2.children().get(0).name(), "missing name defaults to empty string");
+        assertNull(result2.children().get(0).centerName());
+        assertNull(result2.children().get(0).className());
+    }
+
+    @Test
+    void loginWithChildrenThrowsWhenAccountHasNoLinkedChild() {
+        stubMeInfoBody = "{}";
+        stubChildrenBody = "{\"results\":[]}";
+        KidsnoteApiException e = assertThrows(KidsnoteApiException.class,
+                () -> client.loginWithChildren("u", "p"));
+        assertEquals("Kidsnote account has no linked child", e.getMessage());
+
+        stubMeInfoBody = "{\"children\":[]}";
+        stubChildrenBody = "[]";
+        assertThrows(KidsnoteApiException.class, () -> client.loginWithChildren("u", "p"));
+    }
+
+    @Test
+    void loginDelegatesToLoginWithChildrenAndReturnsFirstChild() {
+        stubMeInfoBody = """
+                {"children":[{"id":"first-1","name":"첫째"},{"id":"second-2","name":"둘째"}]}""";
+        KidsnoteSession session = client.login("u", "p");
+        assertEquals("sess-SECRET-A", session.sessionId());
+        assertEquals("first-1", session.childId(), "login() must return the first child of loginWithChildren");
+        assertEquals(1, meInfoHits.get(), "exactly one me/info call — no double login");
+        assertEquals(1, loginHits.get());
+    }
+
     // ---------- reports + albums collection ----------
 
     @Test

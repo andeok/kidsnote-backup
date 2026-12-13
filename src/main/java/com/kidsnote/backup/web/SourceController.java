@@ -23,7 +23,12 @@ import org.springframework.web.bind.annotation.RestController;
 import com.kidsnote.backup.domain.KidsnoteSource;
 import com.kidsnote.backup.security.SecurityUtils;
 import com.kidsnote.backup.service.SourceManagementService;
+import com.kidsnote.backup.service.SourceManagementService.ChildLinkSelection;
+import com.kidsnote.backup.service.SourceManagementService.PreviewChildrenResult;
 import com.kidsnote.backup.web.dto.BatchRunRequest;
+import com.kidsnote.backup.web.dto.LinkChildrenRequest;
+import com.kidsnote.backup.web.dto.PreviewChildrenRequest;
+import com.kidsnote.backup.web.dto.PreviewChildrenResponse;
 import com.kidsnote.backup.web.dto.SourceCredentialsRequest;
 import com.kidsnote.backup.web.dto.SourceResponse;
 import com.kidsnote.backup.web.dto.SourceStatusRequest;
@@ -58,6 +63,41 @@ public class SourceController {
         KidsnoteSource created = sourceService.createSource(SecurityUtils.currentUser().getUserId(),
                 request.label(), request.kidsnoteUsername(), request.kidsnotePassword());
         return ResponseEntity.status(HttpStatus.CREATED).body(SourceResponse.of(created));
+    }
+
+    /**
+     * Multi-child linking step 1: one in-memory kidsnote login, returns the
+     * linked children behind a one-time, owner-bound {@code previewToken}.
+     * The kidsnote {@code sessionid} is NEVER part of the response
+     * (AGENTS.md 1.1); the credentials are never stored.
+     */
+    @PostMapping("/preview-children")
+    public PreviewChildrenResponse previewChildren(@Valid @RequestBody PreviewChildrenRequest request) {
+        PreviewChildrenResult result = sourceService.previewChildren(SecurityUtils.currentUser().getUserId(),
+                request.kidsnoteUsername(), request.kidsnotePassword());
+        List<PreviewChildrenResponse.ChildOption> children = result.children().stream()
+                .map(c -> new PreviewChildrenResponse.ChildOption(c.childId(), c.name(), c.centerName(), c.className()))
+                .toList();
+        return new PreviewChildrenResponse(result.previewToken(), children);
+    }
+
+    /**
+     * Multi-child linking step 2: consumes the one-time {@code previewToken}
+     * (400 {@code INVALID_PREVIEW_TOKEN} when unknown/expired/foreign-owner,
+     * 400 {@code INVALID_CHILD_SELECTION} for children outside the preview)
+     * and creates one source per selected child (201). Only encrypted
+     * child/session ids are persisted.
+     */
+    @PostMapping("/link-children")
+    public ResponseEntity<List<SourceResponse>> linkChildren(@Valid @RequestBody LinkChildrenRequest request) {
+        List<KidsnoteSource> created = sourceService.linkChildren(SecurityUtils.currentUser().getUserId(),
+                request.previewToken(),
+                request.children().stream()
+                        .map(s -> new ChildLinkSelection(s.childId(), s.label()))
+                        .toList());
+        return ResponseEntity.status(HttpStatus.CREATED).body(created.stream()
+                .map(SourceResponse::of)
+                .toList());
     }
 
     @PostMapping("/{sourceId}/reauth")

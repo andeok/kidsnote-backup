@@ -19,6 +19,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -152,8 +153,50 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
         this.includeVideos = properties.isKidsnoteIncludeVideos();
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Delegates to {@link #loginWithChildren(String, String)} and returns
+     * the FIRST linked child — 100% behavior-compatible with the historical
+     * single-child login (including the "no linked child" error).</p>
+     */
     @Override
     public KidsnoteSession login(String username, String password) {
+        KidsnoteLoginChildren result = loginWithChildren(username, password);
+        return new KidsnoteSession(result.sessionId(), result.children().get(0).childId());
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Reuses the exact login call / {@code Set-Cookie: sessionid} parsing
+     * of the historical {@code login(...)}, then resolves ALL children from
+     * {@code GET /api/v1/me/info} ({@code children[]}); when that array is
+     * absent/empty, the legacy root-level {@code child_id} /
+     * {@code enrollment.child_id} fallbacks of {@code me/info} are tried, and
+     * only then {@code GET /api/v1/children/} (root array or
+     * {@code results} array). Each entry's child id is read from
+     * {@code id} / {@code child_id} / {@code enrollment.child_id} /
+     * {@code enrollment[0].child_id}, must pass {@link #validateChildId(String)}
+     * (malformed ids are skipped, never echoed) and is deduplicated in encounter
+     * order. Zero children -> {@link KidsnoteApiException} with a static message.</p>
+     */
+    @Override
+    public KidsnoteLoginChildren loginWithChildren(String username, String password) {
+        String sessionId = performLogin(username, password);
+        List<KidsnoteChildInfo> children = resolveChildren(sessionId);
+        if (children.isEmpty()) {
+            throw new KidsnoteApiException("Kidsnote account has no linked child");
+        }
+        return new KidsnoteLoginChildren(sessionId, children);
+    }
+
+    /**
+     * Performs the single login request and returns only the freshly parsed
+     * {@code sessionid} (never stored anywhere). The credentials exist only
+     * in this method's local scope (zero-credential storage, AGENTS.md 1.1).
+     */
+    private String performLogin(String username, String password) {
         // Zero-credential storage (AGENTS.md 1.1): username/password are
         // validated, used ONLY to build this single request body, and are
         // never stored in a field, log or exception. They become GC-eligible
@@ -204,79 +247,161 @@ public class HttpKidsnoteApiClient implements KidsnoteApiClient {
         if (sessionId == null || sessionId.isBlank()) {
             throw new KidsnoteApiException("Kidsnote login response is missing session material");
         }
-        String childId = resolveChildId(sessionId);
-        return new KidsnoteSession(sessionId, childId);
+        return sessionId;
     }
 
     /**
-     * Resolves the child id for the freshly issued session: first
-     * {@code GET /api/v1/me/info} ({@code children[0].id}, with
-     * {@code child_id} / {@code enrollment.child_id} fallbacks), then — only
-     * when {@code me/info} carries no children — {@code GET /api/v1/children/}
-     * (root array or {@code {"results":[...]}}).
+     * Resolves ALL children linked to the freshly issued session:
+     * {@code GET /api/v1/me/info} {@code children[]} first; when that array is
+     * absent or empty, the legacy root-level {@code child_id} /
+     * {@code enrollment.child_id} fallbacks of {@code me/info}; only then
+     * {@code GET /api/v1/children/} (root array or {@code {"results":[...]}}).
+     * Each entry's child id ({@code id} / {@code child_id} /
+     * {@code enrollment.child_id} / {@code enrollment[0].child_id}) must pass
+     * the M-2 whitelist; malformed entries are skipped silently (never echoed)
+     * and duplicates are removed in encounter order ({@link LinkedHashMap}).
      */
-    private String resolveChildId(String sessionId) {
+    private List<KidsnoteChildInfo> resolveChildren(String sessionId) {
         HttpResponse<String> meInfo = sendApi(getJson(uri(ME_INFO_PATH), sessionId));
         ensureSessionAlive(meInfo);
         if (meInfo.statusCode() != 200) {
             throw new KidsnoteApiException("Kidsnote me/info request returned an unexpected status");
         }
-        String childId = extractChildIdFromMeInfo(parseJson(meInfo.body()));
-        if (childId == null) {
-            HttpResponse<String> children = sendApi(getJson(uri(CHILDREN_PATH), sessionId));
-            ensureSessionAlive(children);
-            if (children.statusCode() != 200) {
-                throw new KidsnoteApiException("Kidsnote children request returned an unexpected status");
-            }
-            JsonNode root = parseJson(children.body());
-            JsonNode first = null;
-            if (root.isArray()) {
-                if (root.size() > 0) {
-                    first = root.get(0);
+        JsonNode meRoot = parseJson(meInfo.body());
+        JsonNode childrenNode = meRoot.get("children");
+        if (childrenNode != null && childrenNode.isArray() && childrenNode.size() > 0) {
+            LinkedHashMap<String, KidsnoteChildInfo> byChildId = new LinkedHashMap<>();
+            boolean first = true;
+            for (JsonNode node : childrenNode) {
+                String childId = extractChildIdFromNode(node);
+                if (childId == null) {
+                    continue; // no usable id on this entry — skip without echoing
                 }
-            } else {
-                JsonNode results = root.path("results");
-                if (results.isArray() && results.size() > 0) {
-                    first = results.get(0);
+                if (first) {
+                    // Legacy strict M-2 check on children[0]: a malformed id of the
+                    // first child must fail the login loudly (never persisted).
+                    validateChildId(childId);
+                    first = false;
                 }
+                collectChild(byChildId, node, childId);
             }
-            if (first != null) {
-                childId = textOrNull(first, "id");
+            if (!byChildId.isEmpty()) {
+                return List.copyOf(byChildId.values());
+            }
+            // every children[] entry had no usable id -> legacy fallback chain below
+        }
+        // Legacy single-child root fallbacks of me/info (root child_id /
+        // root enrollment.child_id) — keeps the historical login() contract.
+        String rootChildId = firstNonBlank(textOrNull(meRoot, "child_id"),
+                textOrNull(meRoot.path("enrollment"), "child_id"));
+        if (rootChildId != null) {
+            validateChildId(rootChildId); // legacy strict M-2 check
+            LinkedHashMap<String, KidsnoteChildInfo> single = new LinkedHashMap<>();
+            collectChild(single, meRoot, rootChildId);
+            return List.copyOf(single.values());
+        }
+        // Final fallback: GET /api/v1/children/ — root array or {"results":[...]}.
+        HttpResponse<String> children = sendApi(getJson(uri(CHILDREN_PATH), sessionId));
+        ensureSessionAlive(children);
+        if (children.statusCode() != 200) {
+            throw new KidsnoteApiException("Kidsnote children request returned an unexpected status");
+        }
+        JsonNode root = parseJson(children.body());
+        List<JsonNode> nodes = new ArrayList<>();
+        if (root.isArray()) {
+            root.forEach(nodes::add);
+        } else {
+            JsonNode results = root.path("results");
+            if (results.isArray()) {
+                results.forEach(nodes::add);
             }
         }
-        if (childId == null || childId.isBlank()) {
-            throw new KidsnoteApiException("Kidsnote account has no linked child");
+        LinkedHashMap<String, KidsnoteChildInfo> byChildId = new LinkedHashMap<>();
+        boolean first = true;
+        for (JsonNode node : nodes) {
+            String childId = extractChildIdFromNode(node);
+            if (childId == null) {
+                continue;
+            }
+            if (first) {
+                validateChildId(childId); // legacy strict M-2 check on the first entry
+                first = false;
+            }
+            collectChild(byChildId, node, childId);
         }
-        // M-2: never hand out (and later persist in the DB) a malformed child id.
-        validateChildId(childId);
-        return childId;
+        return List.copyOf(byChildId.values());
     }
 
-    /** {@code children[0].id} (number or string), then {@code child_id} / {@code enrollment.child_id} fallbacks. */
-    private static String extractChildIdFromMeInfo(JsonNode root) {
-        JsonNode children = root.path("children");
-        if (children.isArray() && children.size() > 0) {
-            JsonNode first = children.get(0);
-            String id = textOrNull(first, "id");
-            if (id != null && !id.isBlank()) {
-                return id;
-            }
-            id = textOrNull(first, "child_id");
-            if (id != null && !id.isBlank()) {
-                return id;
-            }
-            id = textOrNull(first.path("enrollment"), "child_id");
-            if (id != null && !id.isBlank()) {
-                return id;
-            }
-        }
-        String id = textOrNull(root, "child_id");
-        if (id != null && !id.isBlank()) {
+    /**
+     * Extracts the child id of one child node: {@code id}, then
+     * {@code child_id}, then {@code enrollment.child_id} (object) or
+     * {@code enrollment[0].child_id} (array). Blank values yield {@code null}
+     * so the next fallback runs (Low-1).
+     */
+    private static String extractChildIdFromNode(JsonNode node) {
+        String id = firstNonBlank(textOrNull(node, "id"), textOrNull(node, "child_id"));
+        if (id != null) {
             return id;
         }
-        // Low-1: a blank value must yield null so the /api/v1/children/ fallback runs.
-        String enrolled = textOrNull(root.path("enrollment"), "child_id");
-        return (enrolled != null && !enrolled.isBlank()) ? enrolled : null;
+        JsonNode enrollment = node.get("enrollment");
+        if (enrollment != null && enrollment.isArray() && enrollment.size() > 0) {
+            id = textOrNull(enrollment.get(0), "child_id");
+        } else {
+            id = textOrNull(node.path("enrollment"), "child_id");
+        }
+        return (id != null && !id.isBlank()) ? id : null;
+    }
+
+    /**
+     * Validates (M-2 whitelist) and registers one child node. Invalid child
+     * ids are skipped — never handed out, never echoed. {@code name} defaults
+     * to {@code ""} when absent; {@code centerName} comes from the enrollment
+     * (first array element, or the object itself) {@code center_name}, else the
+     * root {@code center_name}; {@code className} from the enrollment
+     * {@code class_name} / {@code belong_to_class_name}, else the root
+     * {@code class_name}.
+     */
+    private static void collectChild(LinkedHashMap<String, KidsnoteChildInfo> byChildId, JsonNode node,
+            String childId) {
+        try {
+            validateChildId(childId);
+        } catch (KidsnoteApiException e) {
+            return; // malformed child id: blocked silently (M-2), never echoed
+        }
+        if (byChildId.containsKey(childId)) {
+            return; // duplicate child id — keep the first occurrence only
+        }
+        String name = textOrNull(node, "name");
+        if (name == null || name.isBlank()) {
+            name = "";
+        }
+        JsonNode enrollment = node.get("enrollment");
+        JsonNode enrollmentRef = null;
+        if (enrollment != null && enrollment.isArray() && enrollment.size() > 0) {
+            enrollmentRef = enrollment.get(0);
+        } else if (enrollment != null && enrollment.isObject()) {
+            enrollmentRef = enrollment;
+        }
+        String centerName = enrollmentRef != null ? textOrNull(enrollmentRef, "center_name") : null;
+        if (centerName == null) {
+            centerName = textOrNull(node, "center_name");
+        }
+        String className = null;
+        if (enrollmentRef != null) {
+            className = firstNonBlank(textOrNull(enrollmentRef, "class_name"),
+                    textOrNull(enrollmentRef, "belong_to_class_name"));
+        }
+        if (className == null) {
+            className = textOrNull(node, "class_name");
+        }
+        byChildId.put(childId, new KidsnoteChildInfo(childId, name, centerName, className));
+    }
+
+    private static String firstNonBlank(String a, String b) {
+        if (a != null && !a.isBlank()) {
+            return a;
+        }
+        return (b != null && !b.isBlank()) ? b : null;
     }
 
     @Override

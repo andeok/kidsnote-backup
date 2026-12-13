@@ -26,6 +26,8 @@ const CODE_MESSAGES: Record<string, string> = {
   NO_ENABLED_TARGETS: '연결된 백업 채널이 없습니다. 먼저 백업 채널과 구독을 연결해 주세요.',
   BACKUP_COOLDOWN: '최근에 수동 백업을 실행했습니다. 잠시 후 다시 시도해 주세요.',
   INVALID_STATUS: '허용되지 않는 상태 변경입니다.',
+  INVALID_PREVIEW_TOKEN: '자녀 조회 세션이 만료되었거나 올바르지 않습니다. 다시 조회해 주세요.',
+  INVALID_CHILD_SELECTION: '선택한 자녀 정보가 올바르지 않습니다.',
   KIDSNOTE_AUTH_FAILED: '키즈노트 계정 로그인에 실패했습니다. 아이디와 비밀번호를 확인해 주세요.',
   KIDSNOTE_UNAVAILABLE: '키즈노트 서버에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.',
   TARGET_NOT_FOUND: '백업 채널을 찾을 수 없습니다.',

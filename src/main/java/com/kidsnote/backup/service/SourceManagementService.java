@@ -3,10 +3,18 @@ package com.kidsnote.backup.service;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -16,6 +24,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import com.kidsnote.backup.client.KidsnoteApiClient;
 import com.kidsnote.backup.client.KidsnoteApiException;
+import com.kidsnote.backup.client.KidsnoteChildInfo;
+import com.kidsnote.backup.client.KidsnoteLoginChildren;
 import com.kidsnote.backup.client.KidsnoteSession;
 import com.kidsnote.backup.client.SessionExpiredException;
 import com.kidsnote.backup.config.BackupProperties;
@@ -27,6 +37,7 @@ import com.kidsnote.backup.repository.DeliveryTargetRepository;
 import com.kidsnote.backup.repository.KidsnoteSourceRepository;
 import com.kidsnote.backup.repository.SubscriptionRepository;
 import com.kidsnote.backup.util.CryptoContexts;
+import com.kidsnote.backup.util.CryptoException;
 import com.kidsnote.backup.util.CryptoService;
 import com.kidsnote.backup.web.ApiException;
 
@@ -65,6 +76,39 @@ public class SourceManagementService {
     private final ConcurrentHashMap<Long, Instant> lastManualTriggerBySource = new ConcurrentHashMap<>();
     /** Guards the cooldown check + batch trigger + timestamp record as one atomic step. */
     private final Object manualTriggerLock = new Object();
+
+    /** TTL of a multi-child preview token (5 minutes). */
+    private static final long PREVIEW_TOKEN_TTL_SECONDS = 300;
+    /** Hard cap of in-memory preview entries (1GB RAM protection, AGENTS.md 1.3). */
+    private static final int MAX_PREVIEW_ENTRIES = 200;
+    /** Max length of a user-given source label. */
+    private static final int MAX_LABEL_LENGTH = 60;
+
+    /**
+     * In-memory, one-time preview tokens for the multi-child linking flow.
+     * Key: opaque {@code previewToken}; value: owner-bound pending link.
+     *
+     * <p>SECURITY (AGENTS.md 1.1): the kidsnote {@code sessionId} is stored ONLY
+     * as an AES-256-GCM ciphertext ({@code CryptoContexts.encrypt}); the token is
+     * a {@link SecureRandom} 32-byte Base64URL value strictly bound to
+     * {@code ownerUserId}; entries expire after 5 minutes and are consumed
+     * (removed) exactly once on a successful link.</p>
+     */
+    private final ConcurrentHashMap<String, PendingChildLink> previewCache = new ConcurrentHashMap<>();
+    private final SecureRandom previewTokenRandom = new SecureRandom();
+
+    /** One pending multi-child link: owner-bound, encrypted session, allowed children, expiry. */
+    public record PendingChildLink(long ownerUserId, String encryptedSessionId,
+            List<KidsnoteChildInfo> children, Instant expiresAt) {
+    }
+
+    /** Result of {@link #previewChildren}: the one-time token plus the child list. */
+    public record PreviewChildrenResult(String previewToken, List<KidsnoteChildInfo> children) {
+    }
+
+    /** One child selection handed to {@link #linkChildren}. */
+    public record ChildLinkSelection(String childId, String label) {
+    }
 
     public SourceManagementService(
             KidsnoteSourceRepository sourceRepository,
@@ -147,13 +191,137 @@ public class SourceManagementService {
                 SourceStatus.ACTIVE, clock.instant(), null));
     }
 
-    /** Re-authenticates an owned source and reactivates it with the fresh encrypted session. */
+    /**
+     * Multi-child linking step 1: one in-memory kidsnote login, then cache the
+     * (encrypted) session behind a fresh one-time {@code previewToken} bound to
+     * {@code ownerUserId} and return the linked children. The kidsnote
+     * credentials never leave this method's scope (AGENTS.md 1.1); the session
+     * id is stored only as AES-256-GCM ciphertext.
+     */
+    public PreviewChildrenResult previewChildren(long ownerUserId, String kidsnoteUsername,
+            String kidsnotePassword) {
+        KidsnoteLoginChildren login = loginWithChildrenOnce(kidsnoteUsername, kidsnotePassword);
+        // Zero-credential: kidsnoteUsername/kidsnotePassword are NOT referenced past this
+        // point; only the encrypted session id reaches the cache.
+        Instant now = clock.instant();
+        evictExpiredPreviewEntries(now);
+        String encryptedSessionId = CryptoContexts.encrypt(cryptoService, login.sessionId());
+        String previewToken = newPreviewToken();
+        previewCache.put(previewToken,
+                new PendingChildLink(ownerUserId, encryptedSessionId, login.children(),
+                        now.plusSeconds(PREVIEW_TOKEN_TTL_SECONDS)));
+        return new PreviewChildrenResult(previewToken, login.children());
+    }
+
+    /**
+     * Multi-child linking step 2: validates the one-time {@code previewToken}
+     * atomically ({@link ConcurrentHashMap#compute}) — unknown, expired or
+     * foreign-owner tokens all answer 400 {@code INVALID_PREVIEW_TOKEN} without
+     * revealing whether the token exists — and that every selected childId is
+     * part of the previewed list (400 {@code INVALID_CHILD_SELECTION}, token NOT
+     * consumed). Only on full validation is the token removed in the same atomic
+     * step (one-time use). Each selected child is then inserted as its own
+     * {@code kidsnote_sources} row with a freshly encrypted (new IV) child id and
+     * session id.
+     */
+    public List<KidsnoteSource> linkChildren(long ownerUserId, String previewToken,
+            List<ChildLinkSelection> selections) {
+        if (previewToken == null || previewToken.isBlank()) {
+            throw ApiException.badRequest("INVALID_PREVIEW_TOKEN",
+                    "자녀 조회 세션이 만료되었거나 올바르지 않습니다. 다시 조회해 주세요");
+        }
+        AtomicReference<PendingChildLink> consumedEntry = new AtomicReference<>();
+        AtomicReference<List<ChildLinkSelection>> consumedSelections = new AtomicReference<>();
+        previewCache.compute(previewToken, (token, entry) -> {
+            if (entry == null || entry.ownerUserId() != ownerUserId
+                    || !entry.expiresAt().isAfter(clock.instant())) {
+                // Same error for unknown / expired / foreign-owner tokens: existence
+                // is never revealed (owner binding, AGENTS.md 1.1).
+                throw ApiException.badRequest("INVALID_PREVIEW_TOKEN",
+                        "자녀 조회 세션이 만료되었거나 올바르지 않습니다. 다시 조회해 주세요");
+            }
+            LinkedHashMap<String, ChildLinkSelection> deduped = new LinkedHashMap<>();
+            if (selections != null) {
+                for (ChildLinkSelection selection : selections) {
+                    if (selection != null && selection.childId() != null && !selection.childId().isBlank()) {
+                        deduped.putIfAbsent(selection.childId(), selection);
+                    }
+                }
+            }
+            if (deduped.isEmpty()) {
+                throw ApiException.badRequest("INVALID_CHILD_SELECTION", "선택한 자녀 정보가 올바르지 않습니다");
+            }
+            Set<String> allowed = new HashSet<>();
+            for (KidsnoteChildInfo child : entry.children()) {
+                allowed.add(child.childId());
+            }
+            for (String childId : deduped.keySet()) {
+                if (!allowed.contains(childId)) {
+                    // Validation failure: the exception aborts compute() BEFORE the
+                    // remapping is applied, so the token is NOT consumed here.
+                    throw ApiException.badRequest("INVALID_CHILD_SELECTION", "선택한 자녀 정보가 올바르지 않습니다");
+                }
+            }
+            consumedEntry.set(entry);
+            consumedSelections.set(List.copyOf(deduped.values()));
+            return null; // one-time use: remove the token atomically with the validation
+        });
+        PendingChildLink entry = consumedEntry.get();
+        List<ChildLinkSelection> selected = consumedSelections.get();
+        // Decrypt the session ONCE into a local variable; it never leaves this scope.
+        String sessionId = CryptoContexts.decrypt(cryptoService, entry.encryptedSessionId());
+        Map<String, KidsnoteChildInfo> byChildId = new LinkedHashMap<>();
+        for (KidsnoteChildInfo child : entry.children()) {
+            byChildId.put(child.childId(), child);
+        }
+        Instant now = clock.instant();
+        List<KidsnoteSource> created = new ArrayList<>();
+        for (ChildLinkSelection selection : selected) {
+            KidsnoteChildInfo child = byChildId.get(selection.childId());
+            String label = resolveChildLabel(selection.label(), child);
+            String encryptedChildId = CryptoContexts.encrypt(cryptoService, child.childId());
+            // Fresh IV per row: encrypt the session id again for every inserted source.
+            String encryptedSessionId = CryptoContexts.encrypt(cryptoService, sessionId);
+            created.add(sourceRepository.insert(new KidsnoteSource(
+                    0, ownerUserId, label, encryptedChildId, encryptedSessionId,
+                    SourceStatus.ACTIVE, now, null)));
+        }
+        return created;
+    }
+
+    /**
+     * Re-authenticates an owned source and reactivates it with the fresh
+     * encrypted session. For multi-child accounts, preserves the source's
+     * existing {@code child_id} when it is still present in the account's
+     * children list so re-authenticating a 2nd child never overwrites it with
+     * child #1.
+     */
     public KidsnoteSource reauthenticate(long ownerUserId, long sourceId, String kidsnoteUsername,
             String kidsnotePassword) {
-        requireOwnedSource(sourceId, ownerUserId);
-        KidsnoteSession session = loginOnce(kidsnoteUsername, kidsnotePassword);
-        String encryptedChildId = CryptoContexts.encrypt(cryptoService, session.childId());
-        String encryptedSessionId = CryptoContexts.encrypt(cryptoService, session.sessionId());
+        KidsnoteSource existing = requireOwnedSource(sourceId, ownerUserId);
+        KidsnoteLoginChildren loginChildren = loginWithChildrenOnce(kidsnoteUsername, kidsnotePassword);
+        String resolvedChildId;
+        String resolvedSessionId;
+        if (loginChildren != null && loginChildren.children() != null && !loginChildren.children().isEmpty()) {
+            resolvedSessionId = loginChildren.sessionId();
+            resolvedChildId = loginChildren.children().get(0).childId();
+            try {
+                String currentChildId = CryptoContexts.decrypt(cryptoService, existing.encryptedChildId());
+                boolean stillLinked = loginChildren.children().stream()
+                        .anyMatch(c -> currentChildId.equals(c.childId()));
+                if (stillLinked) {
+                    resolvedChildId = currentChildId;
+                }
+            } catch (CryptoException ignored) {
+                // Unreadable ciphertext: fall back to the first linked child.
+            }
+        } else {
+            KidsnoteSession session = loginOnce(kidsnoteUsername, kidsnotePassword);
+            resolvedChildId = session.childId();
+            resolvedSessionId = session.sessionId();
+        }
+        String encryptedChildId = CryptoContexts.encrypt(cryptoService, resolvedChildId);
+        String encryptedSessionId = CryptoContexts.encrypt(cryptoService, resolvedSessionId);
         sourceRepository.updateEncryptedSessionAndActivate(sourceId, encryptedChildId, encryptedSessionId,
                 clock.instant());
         return sourceRepository.findById(sourceId)
@@ -233,6 +401,66 @@ public class SourceManagementService {
             throw new ApiException(HttpStatus.BAD_GATEWAY, "KIDSNOTE_UNAVAILABLE",
                     "Kidsnote could not be reached; try again later");
         }
+    }
+
+    /**
+     * Single in-memory kidsnote login that resolves ALL linked children. Same
+     * static, non-sensitive error mapping as {@link #loginOnce}: session expiry
+     * -> 401 {@code KIDSNOTE_AUTH_FAILED}, transport/protocol -> 502
+     * {@code KIDSNOTE_UNAVAILABLE}. Credentials never leave this scope.
+     */
+    private KidsnoteLoginChildren loginWithChildrenOnce(String kidsnoteUsername, String kidsnotePassword) {
+        try {
+            return kidsnoteApiClient.loginWithChildren(kidsnoteUsername, kidsnotePassword);
+        } catch (SessionExpiredException e) {
+            throw ApiException.unauthorized("KIDSNOTE_AUTH_FAILED",
+                    "Kidsnote authentication failed; check the kidsnote account and try again");
+        } catch (KidsnoteApiException e) {
+            throw new ApiException(HttpStatus.BAD_GATEWAY, "KIDSNOTE_UNAVAILABLE",
+                    "Kidsnote could not be reached; try again later");
+        }
+    }
+
+    /**
+     * Preview-cache housekeeping: drop expired entries, then — while the cache
+     * would exceed the {@value #MAX_PREVIEW_ENTRIES} cap — evict the oldest
+     * entry (by expiry, which is insertion order for the uniform TTL).
+     */
+    private void evictExpiredPreviewEntries(Instant now) {
+        previewCache.entrySet().removeIf(e -> !e.getValue().expiresAt().isAfter(now));
+        while (previewCache.size() >= MAX_PREVIEW_ENTRIES) {
+            Map.Entry<String, PendingChildLink> oldest = null;
+            for (Map.Entry<String, PendingChildLink> e : previewCache.entrySet()) {
+                if (oldest == null || e.getValue().expiresAt().isBefore(oldest.getValue().expiresAt())) {
+                    oldest = e;
+                }
+            }
+            if (oldest == null || !previewCache.remove(oldest.getKey(), oldest.getValue())) {
+                return; // concurrent modification — the next call cleans up again
+            }
+        }
+    }
+
+    /** {@link SecureRandom} 32-byte Base64URL (no padding) preview token. */
+    private String newPreviewToken() {
+        byte[] bytes = new byte[32];
+        previewTokenRandom.nextBytes(bytes);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    /**
+     * Label for a linked child: the user-given label (trimmed, max 60 chars)
+     * when non-blank, else the child's name, else the fallback "우리 아이".
+     */
+    private static String resolveChildLabel(String requested, KidsnoteChildInfo child) {
+        if (requested != null && !requested.isBlank()) {
+            String trimmed = requested.trim();
+            return trimmed.length() > MAX_LABEL_LENGTH ? trimmed.substring(0, MAX_LABEL_LENGTH) : trimmed;
+        }
+        if (child != null && child.name() != null && !child.name().isBlank()) {
+            return child.name();
+        }
+        return "우리 아이";
     }
 
     private void deleteStagingFilesBestEffort(List<String> stagingPaths) {

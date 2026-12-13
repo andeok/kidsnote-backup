@@ -307,4 +307,100 @@ describe('SourcesPage', () => {
     expect(screen.queryByRole('button', { name: '수동 백업' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '지금 백업 실행' })).not.toBeInTheDocument();
   });
+
+  // ---------- multi-child linking (preview-children -> link-children) ----------
+
+  const PREVIEW_REPLY = {
+    previewToken: 'preview-tok-1',
+    children: [
+      { childId: 'child-1', name: '첫째', centerName: '햇살어린이집', className: '햇님반' },
+      { childId: 'child-2', name: '둘째', centerName: '달빛어린이집', className: '달반' },
+    ],
+  };
+
+  it('previews children, unchecks one, links the selection, wipes credentials, and shows the success notice', async () => {
+    setXsrfCookie('tok');
+    const fetchMock = stubFetch((url, init) => {
+      if (url === '/api/sources' && (init.method === 'GET' || init.method === undefined)) return jsonReply([]);
+      if (url === '/api/sources/preview-children' && init.method === 'POST') return jsonReply(PREVIEW_REPLY);
+      if (url === '/api/sources/link-children' && init.method === 'POST') {
+        return jsonReply(
+          [{ sourceId: 10, label: '우리아들', status: 'ACTIVE', lastCheckedAt: null, createdAt: null }],
+          201,
+        );
+      }
+      return jsonReply({});
+    });
+    renderWithProviders(<SourcesPage />);
+    await screen.findByLabelText('새 키즈노트 연동 추가 폼');
+
+    fireEvent.change(screen.getByLabelText('키즈노트 아이디'), { target: { value: 'kids-id' } });
+    const pwInput = screen.getByLabelText('키즈노트 비밀번호') as HTMLInputElement;
+    fireEvent.change(pwInput, { target: { value: 'super-secret' } });
+    fireEvent.click(screen.getByRole('button', { name: '자녀 목록 조회 (다자녀 선택)' }));
+
+    // preview request carried the credentials exactly once
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(
+        ([url, init]) => url === '/api/sources/preview-children' && (init as RequestInit).method === 'POST',
+      );
+      expect(call).toBeDefined();
+      expect(JSON.parse((call![1] as RequestInit).body as string)).toEqual({
+        kidsnoteUsername: 'kids-id',
+        kidsnotePassword: 'super-secret',
+      });
+    });
+    // credentials wiped immediately after the request (finally)
+    await waitFor(() => expect(pwInput.value).toBe(''));
+    expect((screen.getByLabelText('키즈노트 아이디') as HTMLInputElement).value).toBe('');
+
+    // both children rendered as checkboxes
+    const first = await screen.findByRole('checkbox', { name: /첫째/ });
+    const second = screen.getByRole('checkbox', { name: /둘째/ });
+    expect(first).toBeChecked();
+    expect(second).toBeChecked();
+    expect(screen.getByText(/햇살어린이집/)).toBeInTheDocument();
+    expect(screen.getByText(/달빛어린이집/)).toBeInTheDocument();
+
+    // uncheck the second child, give the first a custom display label
+    fireEvent.click(second);
+    expect(second).not.toBeChecked();
+    fireEvent.change(screen.getByLabelText('첫째 표시 이름'), { target: { value: '우리아들' } });
+
+    fireEvent.click(screen.getByRole('button', { name: '선택한 아이 연동' }));
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(
+        ([url, init]) => url === '/api/sources/link-children' && (init as RequestInit).method === 'POST',
+      );
+      expect(call).toBeDefined();
+      expect(JSON.parse((call![1] as RequestInit).body as string)).toEqual({
+        previewToken: 'preview-tok-1',
+        children: [{ childId: 'child-1', label: '우리아들' }],
+      });
+      expect(((call![1] as RequestInit).headers as Record<string, string>)['X-XSRF-TOKEN']).toBe('tok');
+    });
+    expect(await screen.findByText('1명의 아이 연동이 완료되었습니다.')).toBeInTheDocument();
+    // the selection panel is closed after success
+    expect(screen.queryByRole('checkbox', { name: /첫째/ })).not.toBeInTheDocument();
+  });
+
+  it('shows the Korean INVALID_PREVIEW_TOKEN message when the one-time token is rejected', async () => {
+    setXsrfCookie('tok');
+    stubFetch((url, init) => {
+      if (url === '/api/sources' && (init.method === 'GET' || init.method === undefined)) return jsonReply([]);
+      if (url === '/api/sources/preview-children' && init.method === 'POST') return jsonReply(PREVIEW_REPLY);
+      if (url === '/api/sources/link-children' && init.method === 'POST') return errorReply('INVALID_PREVIEW_TOKEN', 400);
+      return jsonReply({});
+    });
+    renderWithProviders(<SourcesPage />);
+    await screen.findByLabelText('새 키즈노트 연동 추가 폼');
+    fireEvent.change(screen.getByLabelText('키즈노트 아이디'), { target: { value: 'kids-id' } });
+    fireEvent.change(screen.getByLabelText('키즈노트 비밀번호'), { target: { value: 'pw' } });
+    fireEvent.click(screen.getByRole('button', { name: '자녀 목록 조회 (다자녀 선택)' }));
+    await screen.findByRole('checkbox', { name: /첫째/ });
+
+    fireEvent.click(screen.getByRole('button', { name: '선택한 아이 연동' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('자녀 조회 세션이 만료되었거나 올바르지 않습니다. 다시 조회해 주세요.');
+  });
 });

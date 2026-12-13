@@ -26,6 +26,27 @@ public interface KidsnoteApiClient {
     KidsnoteSession login(String username, String password);
 
     /**
+     * One-shot kidsnote login that resolves ALL children linked to the
+     * account (multi-child linking). Like {@link #login(String, String)} the
+     * credentials are used ONLY to build the single login request and are
+     * never stored, logged or echoed.
+     *
+     * <p>Default implementation delegates to {@link #login(String, String)}
+     * and wraps its single child, so existing mock/stub implementations stay
+     * 100% source- and binary-compatible.</p>
+     *
+     * @return the session material plus every linked child
+     * @throws SessionExpiredException on 401/403/redirect/HTML auth failures
+     * @throws KidsnoteApiException    when the account has no linked child or
+     *                                on transport/protocol errors
+     */
+    default KidsnoteLoginChildren loginWithChildren(String username, String password) {
+        KidsnoteSession s = login(username, password);
+        return new KidsnoteLoginChildren(s.sessionId(),
+                List.of(new KidsnoteChildInfo(s.childId(), "", null, null)));
+    }
+
+    /**
      * Fetches the report image list for a child.
      *
      * @param sessionId kidsnote {@code sessionid} cookie value (secret)

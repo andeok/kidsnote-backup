@@ -74,6 +74,35 @@ export interface SourceStatusRequest {
   status: 'ACTIVE' | 'PAUSED';
 }
 
+/** One selectable child returned by POST /api/sources/preview-children. */
+export interface PreviewChildOption {
+  childId: string;
+  name: string;
+  centerName: string | null;
+  className: string | null;
+}
+
+/**
+ * POST /api/sources/preview-children response. SECURITY: never contains the
+ * kidsnote sessionid — only the one-time, owner-bound previewToken.
+ */
+export interface PreviewChildrenResponse {
+  previewToken: string;
+  children: PreviewChildOption[];
+}
+
+/** One selected child of POST /api/sources/link-children. */
+export interface LinkChildSelection {
+  childId: string;
+  label?: string | null;
+}
+
+/** POST /api/sources/link-children request body. */
+export interface LinkChildrenRequest {
+  previewToken: string;
+  children: LinkChildSelection[];
+}
+
 export type ChannelType = 'SFTP_OUTBOX' | 'NAVER_MYBOX' | 'ONEDRIVE' | 'GOOGLE_DRIVE' | 'TELEGRAM';
 
 export type TargetStatus = 'ACTIVE' | 'AUTH_FAILED' | 'QUOTA_FULL' | 'PAUSED';

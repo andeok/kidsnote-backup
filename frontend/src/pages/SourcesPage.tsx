@@ -4,6 +4,8 @@ import { api } from '../api/client';
 import { koreanMessageForError } from '../api/errors';
 import {
   ZERO_CREDENTIAL_NOTICE,
+  type LinkChildrenRequest,
+  type PreviewChildrenResponse,
   type SourceResponse,
   type SourceStatus,
 } from '../api/types';
@@ -36,6 +38,24 @@ export function SourcesPage() {
   const [submitting, setSubmitting] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [reauthTarget, setReauthTarget] = useState<SourceResponse | null>(null);
+
+  // Multi-child linking state (POST /api/sources/preview-children -> link-children).
+  // The previewToken is one-time and owner-bound server-side; the kidsnote
+  // sessionid never reaches the frontend.
+  const [preview, setPreview] = useState<PreviewChildrenResponse | null>(null);
+  const [checkedChildren, setCheckedChildren] = useState<Record<string, boolean>>({});
+  const [childLabels, setChildLabels] = useState<Record<string, string>>({});
+  const [previewing, setPreviewing] = useState(false);
+  const [linking, setLinking] = useState(false);
+
+  // Unmount guard: no setState may fire after the page is gone.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const load = useCallback(async () => {
     const list = await api.get<SourceResponse[]>('/api/sources');
@@ -73,6 +93,80 @@ export function SourcesPage() {
       setSubmitting(false);
     }
   };
+
+  /**
+   * Multi-child step 1: fetch the linked children of the entered kidsnote
+   * account. The credentials are wiped from state in `finally` immediately
+   * after the request, success or failure (AGENTS.md 1.1 frontend hygiene).
+   */
+  const onPreviewChildren = async () => {
+    setError('');
+    setNotice('');
+    if (!kidsnoteUsername.trim() || !kidsnotePassword) {
+      setError('키즈노트 아이디와 비밀번호를 입력해 주세요.');
+      return;
+    }
+    setPreviewing(true);
+    try {
+      const result = await api.post<PreviewChildrenResponse>('/api/sources/preview-children', {
+        kidsnoteUsername: kidsnoteUsername.trim(),
+        kidsnotePassword,
+      });
+      if (!mountedRef.current) return;
+      const initialChecked: Record<string, boolean> = {};
+      const initialLabels: Record<string, string> = {};
+      for (const child of result.children) {
+        initialChecked[child.childId] = true;
+        initialLabels[child.childId] = '';
+      }
+      setPreview(result);
+      setCheckedChildren(initialChecked);
+      setChildLabels(initialLabels);
+      setNotice('연결된 자녀 목록을 가져왔습니다. 연동할 자녀를 선택해 주세요.');
+    } catch (err) {
+      if (mountedRef.current) setError(koreanMessageForError(err));
+    } finally {
+      // Always wipe the credentials right after the submit attempt.
+      setKidsnoteUsername('');
+      setKidsnotePassword('');
+      if (mountedRef.current) setPreviewing(false);
+    }
+  };
+
+  /** Multi-child step 2: register the selected children (one-time previewToken). */
+  const onLinkChildren = async () => {
+    if (!preview) return;
+    const selected = preview.children.filter((child) => checkedChildren[child.childId]);
+    if (selected.length === 0) {
+      setError('연동할 자녀를 1명 이상 선택해 주세요.');
+      return;
+    }
+    setError('');
+    setNotice('');
+    setLinking(true);
+    try {
+      const request: LinkChildrenRequest = {
+        previewToken: preview.previewToken,
+        children: selected.map((child) => ({
+          childId: child.childId,
+          label: (childLabels[child.childId] ?? '').trim(),
+        })),
+      };
+      const created = await api.post<SourceResponse[]>('/api/sources/link-children', request);
+      if (!mountedRef.current) return;
+      setNotice(`${created.length}명의 아이 연동이 완료되었습니다.`);
+      setPreview(null);
+      setCheckedChildren({});
+      setChildLabels({});
+      await load();
+    } catch (err) {
+      if (mountedRef.current) setError(koreanMessageForError(err));
+    } finally {
+      if (mountedRef.current) setLinking(false);
+    }
+  };
+
+  const selectedCount = preview ? preview.children.filter((child) => checkedChildren[child.childId]).length : 0;
 
   const onToggleStatus = async (source: SourceResponse) => {
     const next: SourceStatus = source.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE';
@@ -154,10 +248,97 @@ export function SourcesPage() {
             required
           />
         </Field>
-        <button type="submit" className={buttonPrimary} disabled={submitting}>
-          {submitting ? '연동 중…' : '연동 추가'}
-        </button>
+        <div className="flex flex-col gap-2">
+          <button type="submit" className={buttonPrimary} disabled={submitting}>
+            {submitting ? '연동 중…' : '연동 추가'}
+          </button>
+          <button
+            type="button"
+            className={buttonSecondary}
+            disabled={submitting || previewing}
+            onClick={() => void onPreviewChildren()}
+          >
+            {previewing ? '조회 중…' : '자녀 목록 조회 (다자녀 선택)'}
+          </button>
+        </div>
       </form>
+
+      {preview && (
+        <section
+          aria-label="자녀 선택 연동"
+          className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4"
+        >
+          <h2 className="text-base font-bold text-slate-900">연동할 자녀 선택</h2>
+          <p className="text-xs text-slate-500">
+            계정에 연결된 자녀 {preview.children.length}명 — 연동할 자녀를 선택하고, 필요하면 표시 이름을 적어
+            주세요.
+          </p>
+          <ul className="flex flex-col gap-3">
+            {preview.children.map((child) => {
+              const checkboxId = `preview-child-${child.childId}`;
+              const subtitle = [child.centerName, child.className].filter(Boolean).join(' · ');
+              const displayName = child.name || '이름 없음';
+              return (
+                <li
+                  key={child.childId}
+                  className="flex flex-col gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3"
+                >
+                  <label
+                    htmlFor={checkboxId}
+                    className="flex min-h-11 cursor-pointer items-center gap-2 text-sm font-medium text-slate-800"
+                  >
+                    <input
+                      id={checkboxId}
+                      type="checkbox"
+                      className="h-5 w-5 shrink-0"
+                      checked={Boolean(checkedChildren[child.childId])}
+                      onChange={(e) =>
+                        setCheckedChildren((prev) => ({ ...prev, [child.childId]: e.target.checked }))
+                      }
+                    />
+                    <span>
+                      {displayName}
+                      {subtitle && <span className="text-xs text-slate-500"> ({subtitle})</span>}
+                    </span>
+                  </label>
+                  <input
+                    className={inputClass}
+                    type="text"
+                    maxLength={60}
+                    aria-label={`${displayName} 표시 이름`}
+                    placeholder={child.name || '표시 이름 (선택)'}
+                    value={childLabels[child.childId] ?? ''}
+                    onChange={(e) =>
+                      setChildLabels((prev) => ({ ...prev, [child.childId]: e.target.value }))
+                    }
+                  />
+                </li>
+              );
+            })}
+          </ul>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              className={buttonSecondary + ' flex-1'}
+              onClick={() => {
+                setPreview(null);
+                setCheckedChildren({});
+                setChildLabels({});
+              }}
+            >
+              취소
+            </button>
+            <button
+              type="button"
+              className={buttonPrimary + ' flex-1'}
+              disabled={linking || selectedCount === 0}
+              onClick={() => void onLinkChildren()}
+            >
+              {linking ? '연동 중…' : '선택한 아이 연동'}
+            </button>
+          </div>
+        </section>
+      )}
 
       <section aria-label="연동 목록" className="flex flex-col gap-3">
         <h2 className="text-base font-bold text-slate-900">내 연동 목록</h2>
