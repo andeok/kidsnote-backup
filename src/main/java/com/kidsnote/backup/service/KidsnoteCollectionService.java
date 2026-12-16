@@ -74,10 +74,20 @@ public class KidsnoteCollectionService {
 
     /**
      * Detailed collection report: the legacy {@link CollectionSummary}
-     * counters plus one {@link SourceCollectedCount} entry per ACTIVE source
-     * that collected at least one new photo.
+     * counters, one {@link SourceCollectedCount} entry per ACTIVE source that
+     * collected at least one new photo ({@code collectedSources}), and one
+     * entry per ACTIVE source that was actually checked against Kidsnote
+     * without error ({@code checkedSources}, including 0-new-item checks).
      */
-    public record CollectionReport(CollectionSummary summary, List<SourceCollectedCount> collectedSources) {
+    public record CollectionReport(
+            CollectionSummary summary,
+            List<SourceCollectedCount> collectedSources,
+            List<SourceCollectedCount> checkedSources) {
+
+        /** Legacy 2-arg constructor kept for existing callers/tests. */
+        public CollectionReport(CollectionSummary summary, List<SourceCollectedCount> collectedSources) {
+            this(summary, collectedSources, collectedSources);
+        }
     }
 
     private final KidsnoteSourceRepository sourceRepository;
@@ -225,10 +235,13 @@ public class KidsnoteCollectionService {
         acc.sourcesVisited++;
         try {
             int collected = processSource(source, sinceInclusive);
-            acc.photosCollected += collected;
-            if (collected > 0) {
-                acc.collectedSources.add(
-                        new SourceCollectedCount(source.ownerUserId(), source.label(), collected));
+            if (collected >= 0) {
+                acc.photosCollected += collected;
+                SourceCollectedCount entry = new SourceCollectedCount(source.ownerUserId(), source.label(), collected);
+                acc.checkedSources.add(entry);
+                if (collected > 0) {
+                    acc.collectedSources.add(entry);
+                }
             }
         } catch (SessionExpiredException e) {
             // AGENTS.md 4장 시나리오 #1: mark EXPIRED, isolate, continue with next source.
@@ -265,11 +278,13 @@ public class KidsnoteCollectionService {
         int sourcesExpired;
         int sourcesFailed;
         final List<SourceCollectedCount> collectedSources = new ArrayList<>();
+        final List<SourceCollectedCount> checkedSources = new ArrayList<>();
 
         CollectionReport toReport() {
             return new CollectionReport(
                     new CollectionSummary(sourcesVisited, photosCollected, sourcesExpired, sourcesFailed),
-                    List.copyOf(collectedSources));
+                    List.copyOf(collectedSources),
+                    List.copyOf(checkedSources));
         }
     }
 
@@ -280,7 +295,7 @@ public class KidsnoteCollectionService {
         if (targets.isEmpty()) {
             log.info("Source {} has no enabled delivery targets; collection skipped", source.sourceId());
             sourceRepository.updateLastCheckedAt(source.sourceId(), clock.instant());
-            return 0;
+            return -1;
         }
 
         // Decrypted values are secrets: local scope only, never logged. AAD contract: aad=null (CryptoContexts).

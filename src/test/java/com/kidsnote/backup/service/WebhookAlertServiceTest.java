@@ -559,6 +559,27 @@ class WebhookAlertServiceTest extends ServiceTestSupport {
     }
 
     @Test
+    void notifyBackupNoNewMediaSendsWeekdayHeartbeatWithoutLeakingTokenAndIsolatesFailures() {
+        User user = insertUser("b6");
+        // no webhook configured -> no-op
+        assertDoesNotThrow(() -> service.notifyBackupNoNewMedia(user.userId(), "우리 아이", "15:00"));
+        assertEquals(0, hits.get());
+
+        service.updateWebhookUrl(user.userId(), base + "/hook/" + TOKEN);
+
+        service.notifyBackupNoNewMedia(user.userId(), "우리 아이", "15:00");
+        assertEquals(1, hits.get());
+        assertTrue(bodies.get(0).contains("BACKUP_NO_NEW_MEDIA"));
+        assertTrue(bodies.get(0).contains("평일 정기 확인(15:00) 완료: 새로 올라온 사진·동영상이 없습니다 (우리 아이)."));
+        assertFalse(bodies.get(0).contains(TOKEN));
+
+        // dispatch failure (500) -> isolated
+        stubStatus = 500;
+        assertDoesNotThrow(() -> service.notifyBackupNoNewMedia(user.userId(), "우리 아이", "18:00"));
+        assertEquals(2, hits.get());
+    }
+
+    @Test
     void webhookTokenNeverAppearsInLogsDuringFailures() {
         Logger serviceLogger = (Logger) LoggerFactory.getLogger(WebhookAlertService.class);
         ListAppender<ILoggingEvent> appender = new ListAppender<>();

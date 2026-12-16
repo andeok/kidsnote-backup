@@ -206,6 +206,18 @@ public class WebhookAlertService {
     }
 
     /**
+     * Best-effort weekday scheduled heartbeat alert: the scheduled run checked
+     * Kidsnote normally for the owner's active source(s), and no new photos or
+     * videos were found. Any failure is fully isolated.
+     */
+    public void notifyBackupNoNewMedia(long ownerUserId, String sourceSummary, String checkedTimeKst) {
+        String timeText = (checkedTimeKst == null || checkedTimeKst.isBlank()) ? "정기" : checkedTimeKst.trim();
+        notifyBestEffort(ownerUserId, "BACKUP_NO_NEW_MEDIA",
+                "[키즈노트 백업] 평일 정기 확인(" + timeText + ") 완료: 새로 올라온 사진·동영상이 없습니다 ("
+                        + safeLabel(sourceSummary) + ").");
+    }
+
+    /**
      * Best-effort batch alert: an SFTP_OUTBOX target folder went from
      * non-empty to empty (the syncing device drained it). A non-positive
      * {@code drainedCount} never sends anything. Any failure is fully isolated.

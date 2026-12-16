@@ -1,7 +1,11 @@
 package com.kidsnote.backup.service;
 
 import java.time.Clock;
+import java.time.DayOfWeek;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -34,6 +38,8 @@ import org.springframework.stereotype.Service;
 public class BackupBatchService {
 
     private static final Logger log = LoggerFactory.getLogger(BackupBatchService.class);
+    private static final ZoneId KST = ZoneId.of("Asia/Seoul");
+    private static final DateTimeFormatter KST_TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm");
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicReference<BatchRunSummary> lastSummary = new AtomicReference<>(null);
@@ -113,7 +119,7 @@ public class BackupBatchService {
     }
 
     private void runScheduled() {
-        BatchRunSummary summary = runBatch();
+        BatchRunSummary summary = runBatch(null, true);
         if (summary.executed()) {
             log.info("Scheduled batch finished: {}", summary);
         }
@@ -122,8 +128,7 @@ public class BackupBatchService {
     /**
      * Runs one full batch (collect -> deliver -> cleanup). Concurrent calls
      * are collapsed: only the first caller executes, the others get an
-     * {@code executed=false} summary immediately. Synchronous — used by the
-     * scheduled triggers (Phase 3 compatible). Equivalent to
+     * {@code executed=false} summary immediately. Equivalent to
      * {@code runBatch(null)}: incremental collection, no {@code sinceInclusive} bound.
      */
     public BatchRunSummary runBatch() {
@@ -135,13 +140,17 @@ public class BackupBatchService {
      * collection step ({@code null} = legacy incremental collection).
      */
     public BatchRunSummary runBatch(Instant sinceInclusive) {
+        return runBatch(sinceInclusive, false);
+    }
+
+    private BatchRunSummary runBatch(Instant sinceInclusive, boolean scheduled) {
         Instant now = clock.instant();
         if (!running.compareAndSet(false, true)) {
             log.warn("A batch is already running; skipping this trigger");
             return BatchRunSummary.skipped(now);
         }
         try {
-            BatchRunSummary summary = doRunBatch(sinceInclusive);
+            BatchRunSummary summary = doRunBatch(sinceInclusive, scheduled);
             lastSummary.set(summary);
             return summary;
         } finally {
@@ -231,24 +240,76 @@ public class BackupBatchService {
     }
 
     private BatchRunSummary doRunBatch(Instant sinceInclusive) {
+        return doRunBatch(sinceInclusive, false);
+    }
+
+    private BatchRunSummary doRunBatch(Instant sinceInclusive, boolean scheduled) {
         Instant startedAt = clock.instant();
-        return finishRun(startedAt, collectionService.collectActiveSourcesDetailed(sinceInclusive));
+        return finishRun(startedAt, collectionService.collectActiveSourcesDetailed(sinceInclusive), scheduled);
     }
 
     private BatchRunSummary doRunSingleSource(long sourceId, Instant sinceInclusive) {
         Instant startedAt = clock.instant();
-        return finishRun(startedAt, collectionService.collectSingleSourceDetailed(sourceId, sinceInclusive));
+        return finishRun(startedAt, collectionService.collectSingleSourceDetailed(sourceId, sinceInclusive), false);
     }
 
     /** Shared tail of every run: deliver -> cleanup -> per-owner alerts -> summary. */
-    private BatchRunSummary finishRun(Instant startedAt, KidsnoteCollectionService.CollectionReport report) {
+    private BatchRunSummary finishRun(
+            Instant startedAt, KidsnoteCollectionService.CollectionReport report, boolean scheduled) {
         DeliverySummary delivery = deliveryService.deliverDueJobs();
         CleanupSummary cleanup = cleanupService.cleanup();
+        Instant finishedAt = clock.instant();
         // Only AFTER delivery and cleanup finished: alert each owner about the
         // new photos collected from THEIR OWN sources (multi-user isolation).
         notifyBackupCompletedPerOwner(report.collectedSources());
-        Instant finishedAt = clock.instant();
+        // On weekday scheduled runs, also send a heartbeat "no new media" alert
+        // per owner whose checked source(s) all had zero new items, so the user
+        // knows the scheduled check actually ran.
+        if (scheduled && isWeekdayKst(finishedAt)) {
+            notifyNoNewMediaPerOwner(report.checkedSources(), finishedAt);
+        }
         return new BatchRunSummary(true, startedAt, finishedAt, report.summary(), delivery, cleanup);
+    }
+
+    private static boolean isWeekdayKst(Instant instant) {
+        DayOfWeek dow = ZonedDateTime.ofInstant(instant, KST).getDayOfWeek();
+        return dow != DayOfWeek.SATURDAY && dow != DayOfWeek.SUNDAY;
+    }
+
+    private void notifyNoNewMediaPerOwner(
+            List<KidsnoteCollectionService.SourceCollectedCount> checkedSources, Instant finishedAt) {
+        if (webhookAlertService == null || checkedSources == null || checkedSources.isEmpty()) {
+            return;
+        }
+        String checkedTimeKst = ZonedDateTime.ofInstant(finishedAt, KST).format(KST_TIME_FORMAT);
+        Map<Long, List<KidsnoteCollectionService.SourceCollectedCount>> byOwner = new LinkedHashMap<>();
+        for (KidsnoteCollectionService.SourceCollectedCount entry : checkedSources) {
+            byOwner.computeIfAbsent(entry.ownerUserId(), key -> new ArrayList<>()).add(entry);
+        }
+        for (Map.Entry<Long, List<KidsnoteCollectionService.SourceCollectedCount>> entry : byOwner.entrySet()) {
+            try {
+                List<KidsnoteCollectionService.SourceCollectedCount> sources = entry.getValue();
+                int totalPhotos = sources.stream()
+                        .mapToInt(KidsnoteCollectionService.SourceCollectedCount::photosCollected)
+                        .sum();
+                if (totalPhotos > 0) {
+                    continue; // BACKUP_COMPLETED was already sent for this owner
+                }
+                String sourceSummary = sources.stream()
+                        .map(source -> {
+                            String label = source.sourceLabel();
+                            return (label == null || label.isBlank()) ? "미지정" : label.trim();
+                        })
+                        .collect(Collectors.joining(", "));
+                webhookAlertService.notifyBackupNoNewMedia(entry.getKey(), sourceSummary, checkedTimeKst);
+            } catch (Throwable t) {
+                if (t instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                log.warn("No-new-media notification for user {} was not delivered (isolated): {}",
+                        entry.getKey(), t.getClass().getSimpleName());
+            }
+        }
     }
 
     /**

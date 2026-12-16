@@ -147,12 +147,16 @@ class BackupBatchServiceTest extends ServiceTestSupport {
         }
     }
 
-    /** Records {@code notifyBackupCompleted} calls without any network. */
+    /** Records {@code notifyBackupCompleted} and {@code notifyBackupNoNewMedia} calls without any network. */
     static class RecordingWebhookAlertService extends WebhookAlertService {
         record BackupCall(long ownerUserId, String sourceSummary, int photosCollected) {
         }
 
+        record NoNewMediaCall(long ownerUserId, String sourceSummary, String checkedTimeKst) {
+        }
+
         final List<BackupCall> backupCalls = new CopyOnWriteArrayList<>();
+        final List<NoNewMediaCall> noNewMediaCalls = new CopyOnWriteArrayList<>();
 
         RecordingWebhookAlertService() {
             super(null, null, null,
@@ -163,6 +167,11 @@ class BackupBatchServiceTest extends ServiceTestSupport {
         @Override
         public void notifyBackupCompleted(long ownerUserId, String sourceSummary, int photosCollected) {
             backupCalls.add(new BackupCall(ownerUserId, sourceSummary, photosCollected));
+        }
+
+        @Override
+        public void notifyBackupNoNewMedia(long ownerUserId, String sourceSummary, String checkedTimeKst) {
+            noNewMediaCalls.add(new NoNewMediaCall(ownerUserId, sourceSummary, checkedTimeKst));
         }
     }
 
@@ -543,5 +552,70 @@ class BackupBatchServiceTest extends ServiceTestSupport {
         }
         assertFalse(batch.status().running(), "the accepted per-source run must finish");
         assertTrue(batch.status().lastSummary().executed());
+    }
+
+    // ---------- weekday scheduled "no new media" heartbeat alerts ----------
+
+    @Test
+    void scheduledWeekdayRunWithZeroNewMediaSendsNoNewMediaAlertPerOwner() {
+        // 2026-12-16T06:00:00Z == 2026-12-16 15:00 KST (Wednesday)
+        clock.set(Instant.parse("2026-12-16T06:00:00Z"));
+
+        User userA = insertUser("ua");
+        User userB = insertUser("ub");
+        KidsnoteSource a1 = insertLabeledSource(userA.userId(), "첫째 아이", "childA1", "sessA1");
+        KidsnoteSource a2 = insertLabeledSource(userA.userId(), "둘째 아이", "childA2", "sessA2");
+        KidsnoteSource b1 = insertLabeledSource(userB.userId(), "B 아이", "childB1", "sessB1");
+        DeliveryTarget tA = insertTarget(userA.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"outA\"}");
+        DeliveryTarget tB = insertTarget(userB.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"outB\"}");
+        subscriptionRepository.upsert(a1.sourceId(), tA.targetId(), true);
+        subscriptionRepository.upsert(a2.sourceId(), tA.targetId(), true);
+        subscriptionRepository.upsert(b1.sourceId(), tB.targetId(), true);
+
+        // userA has 0 new media across both sources; userB gets 1 new photo.
+        var fake = new KidsnoteCollectionServiceTest.FakeKidsnoteApiClient();
+        fake.imagesByChild.put("childB1", List.of(image("rB", "b1", "B1.jpg")));
+
+        RecordingWebhookAlertService webhook = new RecordingWebhookAlertService();
+        BackupBatchService batch = newBatchService(fake, new RecordingSleeper(), webhook);
+        batch.scheduledBatchAfternoon();
+
+        // userB receives BACKUP_COMPLETED only (no duplicate no-new-media alert).
+        assertEquals(1, webhook.backupCalls.size());
+        assertEquals(userB.userId(), webhook.backupCalls.get(0).ownerUserId());
+
+        // userA receives one aggregated BACKUP_NO_NEW_MEDIA heartbeat with KST time 15:00.
+        assertEquals(1, webhook.noNewMediaCalls.size());
+        var call = webhook.noNewMediaCalls.get(0);
+        assertEquals(userA.userId(), call.ownerUserId());
+        assertEquals("첫째 아이, 둘째 아이", call.sourceSummary());
+        assertEquals("15:00", call.checkedTimeKst());
+    }
+
+    @Test
+    void noNewMediaAlertNotSentOnWeekendOrManualRunOrWhenSourceSkippedOrExpired() {
+        User user = insertUser("u1");
+        KidsnoteSource source = insertLabeledSource(user.userId(), "우리 아이", "child1", "sess1");
+        DeliveryTarget target = insertTarget(user.userId(), ChannelType.SFTP_OUTBOX, "{\"subDir\":\"out\"}");
+        subscriptionRepository.upsert(source.sourceId(), target.targetId(), true);
+
+        var fake = new KidsnoteCollectionServiceTest.FakeKidsnoteApiClient();
+        RecordingWebhookAlertService webhook = new RecordingWebhookAlertService();
+
+        // 1) Manual runBatch() on weekday with 0 new media -> no heartbeat alert
+        clock.set(Instant.parse("2026-12-16T06:00:00Z"));
+        newBatchService(fake, new RecordingSleeper(), webhook).runBatch();
+        assertTrue(webhook.noNewMediaCalls.isEmpty(), "manual runBatch must not send scheduled heartbeat");
+
+        // 2) Scheduled run on Saturday (2026-12-19 15:00 KST) -> no heartbeat alert
+        clock.set(Instant.parse("2026-12-19T06:00:00Z"));
+        newBatchService(fake, new RecordingSleeper(), webhook).scheduledBatchAfternoon();
+        assertTrue(webhook.noNewMediaCalls.isEmpty(), "weekend run must not send weekday heartbeat");
+
+        // 3) Weekday scheduled run where source has no enabled target -> not checked -> no heartbeat
+        clock.set(Instant.parse("2026-12-16T06:30:00Z"));
+        subscriptionRepository.upsert(source.sourceId(), target.targetId(), false);
+        newBatchService(fake, new RecordingSleeper(), webhook).scheduledBatchHalfPast();
+        assertTrue(webhook.noNewMediaCalls.isEmpty(), "unchecked source (no enabled target) must not send heartbeat");
     }
 }
