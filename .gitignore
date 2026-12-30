@@ -1,0 +1,26 @@
+# Gradle & Android Studio
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+captures/
+.cxx/
+.externalNativeBuild/
+
+# Secrets & Credentials (AGENTS.md Rule 6)
+docs/kidsnote-api.md
+google-services.json
+*.jks
+*.keystore
+*.p12
+*.env
+.env*
+secrets.properties
+
+# OS / Misc
+.DS_Store
+Thumbs.db
+*.log
