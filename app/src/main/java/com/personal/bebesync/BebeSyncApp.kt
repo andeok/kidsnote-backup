@@ -16,9 +16,12 @@ import com.personal.bebesync.data.scheduler.AutoBackupScheduler
 import com.personal.bebesync.data.scheduler.SyncNotificationManager
 import com.personal.bebesync.data.source.MediaSource
 import com.personal.bebesync.data.storage.AndroidStorageSpaceProvider
+import com.personal.bebesync.data.update.AndroidApkInstaller
+import com.personal.bebesync.data.update.GitHubUpdateRepository
 import com.personal.bebesync.domain.engine.SyncOrchestrator
 import com.personal.bebesync.domain.engine.SyncItemStore
 import com.personal.bebesync.domain.engine.StorageSpaceProvider
+import com.personal.bebesync.domain.engine.UpdateChecker
 import java.io.File
 
 class BebeSyncApp : Application() {
@@ -50,6 +53,16 @@ class AppContainer(context: Context) {
     }
     val localFileCleaner: LocalFileCleaner by lazy {
         LocalFileCleaner(context, itemStore)
+    }
+
+    val updateRepository: GitHubUpdateRepository by lazy {
+        GitHubUpdateRepository()
+    }
+    val updateChecker: UpdateChecker by lazy {
+        UpdateChecker(BuildConfig.VERSION_NAME, updateRepository)
+    }
+    val apkInstaller: AndroidApkInstaller by lazy {
+        AndroidApkInstaller(context)
     }
 
     val mediaSource: MediaSource by lazy {

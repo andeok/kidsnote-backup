@@ -60,6 +60,20 @@ fun HomeScreen(viewModel: AppViewModel) {
             }
         }
 
+        // 업데이트 배너
+        state.availableUpdate?.let { update ->
+            item {
+                UpdateBanner(
+                    update = update,
+                    isDownloading = state.isDownloadingUpdate,
+                    progress = state.updateDownloadProgress,
+                    downloadedApkPath = state.downloadedApkPath,
+                    statusMessage = state.updateStatusMessage,
+                    onDownloadAndInstall = viewModel::downloadAndInstallUpdate,
+                )
+            }
+        }
+
         // 히어로 현황 카드
         item {
             TossCard {
@@ -269,7 +283,7 @@ private fun LatestRunSummary(run: SyncRunRecord) {
         run.status == SyncRunStatus.CANCELLED ->
             "취소됨"
         run.status == SyncRunStatus.FAILED ->
-            "백업 실패"
+            if (run.failedCount > 0) "백업 실패 (실패 ${run.failedCount}건)" else "백업 실패"
         else -> ""
     }
     val statusColor = when (run.status) {
@@ -283,25 +297,105 @@ private fun LatestRunSummary(run: SyncRunRecord) {
     val dateText = formatShortDateTime(run.startedAtMillis)
 
     TossCard {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            // 1줄: "최근 실행" + 일시
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "최근 실행",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textTertiary,
+                )
+                Text(
+                    text = dateText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textTertiary,
+                )
+            }
+            // 2줄: 실행 유형 + 요약
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = triggerLabel,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textSecondary,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = summaryText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = statusColor,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(start = 8.dp),
+                    textAlign = TextAlign.End,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpdateBanner(
+    update: com.personal.bebesync.domain.model.AppUpdateInfo,
+    isDownloading: Boolean,
+    progress: Float,
+    downloadedApkPath: String?,
+    statusMessage: String?,
+    onDownloadAndInstall: () -> Unit,
+) {
+    val colors = MaterialTheme.tossColors
+    val isInstallReady = downloadedApkPath != null && !isDownloading
+    TossCard {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TossBadge(
+                    text = "업데이트",
+                    backgroundColor = colors.primarySoft,
+                    contentColor = colors.primary,
+                )
+                Text(
+                    text = "새 버전 ${update.tagName} 출시",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textSecondary,
+                )
+            }
             Text(
-                text = "최근 실행 · $dateText $triggerLabel",
+                text = update.releaseNotes.take(200),
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.textSecondary,
-                modifier = Modifier.weight(1f).padding(end = 8.dp),
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = summaryText,
-                style = MaterialTheme.typography.bodySmall,
-                color = statusColor,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
+            if (isDownloading) {
+                TossProgressBar(progress = progress)
+                Text(
+                    text = "다운로드 중... ${"%.0f".format(progress * 100)}%",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textTertiary,
+                )
+            } else if (!statusMessage.isNullOrBlank()) {
+                Text(
+                    text = statusMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                )
+            }
+            TossPrimaryButton(
+                text = if (isInstallReady) "설치하기" else "지금 업데이트",
+                onClick = onDownloadAndInstall,
+                enabled = !isDownloading,
             )
         }
     }

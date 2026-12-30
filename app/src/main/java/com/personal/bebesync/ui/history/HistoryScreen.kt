@@ -211,6 +211,7 @@ private fun TossSegmentedControl(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp)),
+        shape = RoundedCornerShape(12.dp),
         color = colors.canvas,
         shadowElevation = 0.dp,
     ) {
@@ -224,6 +225,7 @@ private fun TossSegmentedControl(
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(8.dp)),
+                    shape = RoundedCornerShape(8.dp),
                     color = if (selected) colors.surface else colors.canvas,
                     shadowElevation = if (selected) 1.dp else 0.dp,
                     onClick = { onTabSelected(tab) },
@@ -370,7 +372,7 @@ private fun SyncRunCard(run: SyncRunRecord) {
         run.status == SyncRunStatus.CANCELLED ->
             "사용자 요청으로 중지됨 (성공 ${run.successCount}건)"
         run.status == SyncRunStatus.FAILED ->
-            "백업 실패 (실패 ${run.failedCount}건)"
+            if (run.failedCount > 0) "백업 실패 (실패 ${run.failedCount}건)" else "백업 실패"
         else -> ""
     }
     val durationText = formatDuration(run.durationMillis)

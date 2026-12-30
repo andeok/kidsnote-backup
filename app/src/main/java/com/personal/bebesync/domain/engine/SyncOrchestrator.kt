@@ -112,11 +112,14 @@ class SyncOrchestrator(
         var skippedCount = 0
         var sessionExpired = false
         var totalItems = 0
+        var runRecorded = false
 
         suspend fun recordRun(
             status: SyncRunStatus,
             errorMessage: String? = null,
         ) {
+            if (runRecorded) return
+            runRecorded = true
             val record = SyncRunRecord(
                 triggerType = triggerType,
                 status = status,

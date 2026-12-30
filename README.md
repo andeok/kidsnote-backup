@@ -28,6 +28,7 @@ Android 기기(1차 타겟: Pixel 1 / Android 10)에서 별도 서버 없이 키
   - **게시물별 탭**: 게시물 단위로 묶인 카드 목록 → 탭하면 개별 사진·영상 상세, 갤러리 바로 열기, 실패 항목만 재시도 가능
   - **실행 기록 탭**: 자동/수동/재시도 모든 실행의 시각·소요 시간·성공/건너뜀/실패·세션 만료·저용량 중단 이력을 영구 기록 (신규 사진 없이 전부 건너뜀된 자동 백업도 확인 가능)
 - **보안 저장**: 키즈노트 계정 및 세션 쿠키는 `EncryptedSharedPreferences`(AES-256-GCM)에 암호화 저장되며, 로그·오류 메시지·알림에 평문 노출하지 않습니다.
+- **앱 내 업데이트 확인 및 원터치 설치 (v1.0.1+)**: GitHub Releases 최신 버전을 자동으로 확인해 홈 배너·설정 화면에서 바로 APK를 다운로드하고 `FileProvider`를 통해 안전하게 설치합니다. (키즈노트 쿠키 미포함 별도 클라이언트, 모든 리다이렉트 구간 신뢰 호스트·HTTPS 검증)
 
 ---
 
@@ -49,10 +50,11 @@ app/src/main/java/com/personal/bebesync/
 │   ├── security/     # EncryptedCredentialStore, PersistentCookieJar
 │   ├── settings/     # DataStore UserSettingsRepository
 │   ├── storage/      # StatFs 기반 잔여 용량 조회
+│   ├── update/       # GitHub Releases 업데이트 조회·검증 다운로드, FileProvider APK 설치
 │   └── scheduler/    # AlarmManager, BroadcastReceiver(알람/부팅), AutoBackupWorker, 알림
 ├── domain/           # [순수 Kotlin — android.*/androidx.* 의존성 0건]
-│   ├── model/        # SyncConfig, SyncProgress, HistoryPostGroup, SyncRunRecord
-│   └── engine/       # SyncOrchestrator, FileNameFormatter, ScheduleCalculator, HistoryPostGrouper, StorageCleanupGuard
+│   ├── model/        # SyncConfig, SyncProgress, HistoryPostGroup, SyncRunRecord, AppUpdateInfo
+│   └── engine/       # SyncOrchestrator, FileNameFormatter, ScheduleCalculator, HistoryPostGrouper, StorageCleanupGuard, VersionComparator, UpdateChecker
 └── ui/
     ├── theme/        # Light/Dark 디자인 토큰 및 시스템 바 동기화
     ├── components/   # 공통 카드·버튼·배지·진행률 컴포넌트
@@ -72,7 +74,7 @@ JDK 17과 Android SDK 34 환경에서 실행합니다.
 # 디버그 APK 빌드
 ./gradlew assembleDebug
 
-# JVM 단위 테스트 실행 (141 tests)
+# JVM 단위 테스트 실행 (180 tests)
 ./gradlew testDebugUnitTest
 
 # Android Lint 검사
@@ -91,5 +93,6 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ---
 
 ## 로드맵
-- **v1.0 (완료)**: 키즈노트 수집 → `DCIM/KidsBackup/` 플랫 저장, EXIF/날짜 보정, 중복 방지, 필터·미리보기·실패 재시도, 잔여 용량 보호, 요일+시각 자동 백업(`-4일` 조기 종료), `sync_runs` 실행 기록, 토스 스타일 UI 및 이력 Master-Detail
+- **v1.0.0 (완료)**: 키즈노트 수집 → `DCIM/KidsBackup/` 플랫 저장, EXIF/날짜 보정, 중복 방지, 필터·미리보기·실패 재시도, 잔여 용량 보호, 요일+시각 자동 백업(`-4일` 조기 종료), `sync_runs` 실행 기록, 토스 스타일 UI 및 이력 Master-Detail
+- **v1.0.1 (완료)**: GitHub Releases 연동 앱 내 업데이트 확인 · 진행률 다운로드 · `FileProvider` 원터치 설치
 - **v2.0 (예정)**: `BackupDestination` 클라우드 구현체(네이버 MYBOX, Google Drive), 저장소별 ON/OFF 토글, 동기화 이력 클라우드 백업/복원

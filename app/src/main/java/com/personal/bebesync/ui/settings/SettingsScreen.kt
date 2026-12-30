@@ -416,6 +416,21 @@ fun SettingsScreen(viewModel: AppViewModel) {
                 }
             }
         }
+
+        // 앱 정보 및 업데이트
+        item {
+            AppInfoUpdateCard(
+                currentVersion = state.currentVersionName,
+                availableUpdate = state.availableUpdate,
+                isCheckingUpdate = state.isCheckingUpdate,
+                isDownloadingUpdate = state.isDownloadingUpdate,
+                updateDownloadProgress = state.updateDownloadProgress,
+                updateStatusMessage = state.updateStatusMessage,
+                downloadedApkPath = state.downloadedApkPath,
+                onCheckForUpdate = { viewModel.checkForUpdate(silent = false) },
+                onDownloadAndInstall = viewModel::downloadAndInstallUpdate,
+            )
+        }
     }
 }
 
@@ -530,6 +545,83 @@ private fun StoragePermissionCard() {
                 text = "저장소 권한 요청",
                 onClick = { permissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE) },
             )
+        }
+    }
+}
+
+@Composable
+private fun AppInfoUpdateCard(
+    currentVersion: String,
+    availableUpdate: com.personal.bebesync.domain.model.AppUpdateInfo?,
+    isCheckingUpdate: Boolean,
+    isDownloadingUpdate: Boolean,
+    updateDownloadProgress: Float,
+    updateStatusMessage: String?,
+    downloadedApkPath: String?,
+    onCheckForUpdate: () -> Unit,
+    onDownloadAndInstall: () -> Unit,
+) {
+    val colors = MaterialTheme.tossColors
+    val isInstallReady = downloadedApkPath != null && !isDownloadingUpdate
+    TossCard {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(
+                text = "앱 정보 및 업데이트",
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.textPrimary,
+            )
+            TossDivider()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "현재 버전",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textSecondary,
+                )
+                Text(
+                    text = "v$currentVersion",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textPrimary,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                )
+            }
+            TossSecondaryButton(
+                text = if (isCheckingUpdate) "확인 중..." else "업데이트 확인",
+                onClick = onCheckForUpdate,
+                enabled = !isCheckingUpdate && !isDownloadingUpdate,
+            )
+            availableUpdate?.let { update ->
+                TossDivider()
+                Text(
+                    text = "새 버전 ${update.tagName} 사용 가능",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.primary,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                )
+                if (isDownloadingUpdate) {
+                    com.personal.bebesync.ui.components.TossProgressBar(progress = updateDownloadProgress)
+                    Text(
+                        text = "다운로드 중... ${"%.0f".format(updateDownloadProgress * 100)}%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textTertiary,
+                    )
+                }
+                TossPrimaryButton(
+                    text = if (isInstallReady) "설치하기" else "${update.tagName} 다운로드 및 설치",
+                    onClick = onDownloadAndInstall,
+                    enabled = !isDownloadingUpdate,
+                )
+            }
+            updateStatusMessage?.let { message ->
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                )
+            }
         }
     }
 }

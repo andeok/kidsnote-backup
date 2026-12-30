@@ -16,9 +16,12 @@ import com.personal.bebesync.data.source.BoardType
 import com.personal.bebesync.data.source.MediaSource
 import com.personal.bebesync.data.source.SourceCredentials
 import com.personal.bebesync.data.source.SourceException
+import com.personal.bebesync.data.update.AndroidApkInstaller
 import com.personal.bebesync.domain.engine.HistoryPostGrouper
 import com.personal.bebesync.domain.engine.ScheduleCalculator
 import com.personal.bebesync.domain.engine.SyncOrchestrator
+import com.personal.bebesync.domain.engine.UpdateChecker
+import com.personal.bebesync.domain.model.AppUpdateInfo
 import com.personal.bebesync.domain.model.HistoryPostGroup
 import com.personal.bebesync.domain.model.SyncMode
 import com.personal.bebesync.domain.model.SyncPhase
@@ -73,6 +76,13 @@ data class AppUiState(
     val failedCount: Int = 0,
     val isSyncing: Boolean = false,
     val errorMessage: String? = null,
+    val currentVersionName: String = "",
+    val availableUpdate: AppUpdateInfo? = null,
+    val isCheckingUpdate: Boolean = false,
+    val isDownloadingUpdate: Boolean = false,
+    val updateDownloadProgress: Float = 0f,
+    val updateStatusMessage: String? = null,
+    val downloadedApkPath: String? = null,
 ) {
     val filteredHistoryPostGroups: List<HistoryPostGroup>
         get() = when (historyFilter) {
@@ -89,16 +99,21 @@ class AppViewModel(
     private val settingsRepository: UserSettingsRepository,
     database: AppDatabase,
     private val autoBackupScheduler: AutoBackupScheduler? = null,
+    private val updateChecker: UpdateChecker? = null,
+    private val apkInstaller: AndroidApkInstaller? = null,
+    currentVersionName: String = "",
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(AppUiState())
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
     private val dao = database.syncItemDao()
     private val runDao = database.syncRunDao()
     private var syncJob: Job? = null
+    private var updateDownloadJob: Job? = null
     private var lastSavedStartDateMillis: Long? = null
     private var lastSavedBasePath: String? = null
 
     init {
+        _uiState.update { it.copy(currentVersionName = currentVersionName) }
         loadAccountAndSettings()
         observeHistory()
         observeSyncRuns()
@@ -106,6 +121,12 @@ class AppViewModel(
             val settings = settingsRepository.currentSettings()
             val next = autoBackupScheduler?.scheduleNext(settings) ?: calculateNextTrigger(settings)
             _uiState.update { it.copy(nextAutoBackupMillis = next) }
+        }
+        // 앱 시작 시 조용히 업데이트 확인 (오프라인/실패 시 에러 배너 절대 안 띄움)
+        if (updateChecker != null) {
+            viewModelScope.launch {
+                checkForUpdate(silent = true)
+            }
         }
     }
 
@@ -490,6 +511,119 @@ class AppViewModel(
         syncJob?.cancel()
     }
 
+    // ============ 업데이트 관련 ============
+
+    fun checkForUpdate(silent: Boolean = false) {
+        val checker = updateChecker ?: return
+        if (_uiState.value.isCheckingUpdate) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCheckingUpdate = true) }
+            try {
+                val update = checker.checkForUpdate()
+                if (update != null) {
+                    _uiState.update {
+                        it.copy(
+                            availableUpdate = update,
+                            isCheckingUpdate = false,
+                            updateStatusMessage = if (silent) null else "새 버전이 있습니다",
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isCheckingUpdate = false,
+                            updateStatusMessage = if (silent) null else
+                                "최신 버전(v${it.currentVersionName})을 사용 중이에요",
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isCheckingUpdate = false,
+                        updateStatusMessage = if (silent) null else "업데이트를 확인하지 못했습니다",
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val installer = apkInstaller ?: return
+        val checker = updateChecker ?: return
+        val update = _uiState.value.availableUpdate ?: return
+        if (updateDownloadJob?.isActive == true || _uiState.value.isDownloadingUpdate) return
+
+        updateDownloadJob = viewModelScope.launch {
+            try {
+                val (targetFile, alreadyDownloaded) = withContext(Dispatchers.IO) {
+                    val file = installer.resolveApkFile(update.tagName)
+                    file to (file.exists() && file.length() > 0L)
+                }
+
+                if (alreadyDownloaded) {
+                    val launched = installer.launchInstall(targetFile)
+                    _uiState.update {
+                        it.copy(
+                            downloadedApkPath = targetFile.absolutePath,
+                            updateStatusMessage = if (launched) {
+                                "설치를 진행합니다"
+                            } else {
+                                "알 수 없는 앱 설치 권한을 허용한 뒤 다시 '설치하기'를 눌러주세요"
+                            },
+                        )
+                    }
+                    return@launch
+                }
+
+                _uiState.update {
+                    it.copy(
+                        isDownloadingUpdate = true,
+                        updateDownloadProgress = 0f,
+                        updateStatusMessage = "업데이트를 다운로드하는 중...",
+                    )
+                }
+
+                withContext(Dispatchers.IO) {
+                    installer.cleanupOldApks()
+                }
+                val downloadedFile = checker.downloadApk(
+                    update.apkDownloadUrl,
+                    targetFile,
+                ) { downloaded, total ->
+                    val progress = if (total > 0) downloaded.toFloat() / total.toFloat() else 0f
+                    _uiState.update { it.copy(updateDownloadProgress = progress) }
+                }
+                val launched = installer.launchInstall(downloadedFile)
+                _uiState.update {
+                    it.copy(
+                        isDownloadingUpdate = false,
+                        updateDownloadProgress = 1f,
+                        downloadedApkPath = downloadedFile.absolutePath,
+                        updateStatusMessage = if (launched) {
+                            "다운로드 완료. 설치를 진행합니다"
+                        } else {
+                            "알 수 없는 앱 설치 권한을 허용한 뒤 다시 '설치하기'를 눌러주세요"
+                        },
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isDownloadingUpdate = false,
+                        updateStatusMessage = "다운로드에 실패했습니다. 네트워크 연결을 확인해 주세요",
+                    )
+                }
+            }
+        }
+    }
+
+    // ============ 끝 업데이트 관련 ============
+
     private fun generalizedError(e: Exception): String = when (e) {
         is SourceException.AuthenticationFailed ->
             "로그인에 실패했습니다. 아이디/비밀번호를 확인해 주세요"
@@ -552,6 +686,9 @@ class AppViewModelFactory(
             settingsRepository = container.settingsRepository,
             database = container.database,
             autoBackupScheduler = container.autoBackupScheduler,
+            updateChecker = container.updateChecker,
+            apkInstaller = container.apkInstaller,
+            currentVersionName = com.personal.bebesync.BuildConfig.VERSION_NAME,
         ) as T
     }
 }
